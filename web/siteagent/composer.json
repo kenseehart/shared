@@ -1,0 +1,16 @@
+{
+    "name": "kenseehart/siteagent",
+    "description": "The webdev Claude agent for the siteauth sites",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": "^8.1",
+        "anthropic-ai/sdk": "^1.14",
+        "guzzlehttp/guzzle": "^7.9"
+    },
+    "config": {
+        "platform": {"php": "8.1.0"},
+        "allow-plugins": {"php-http/discovery": false},
+        "sort-packages": true
+    }
+}

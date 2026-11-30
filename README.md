@@ -7,7 +7,8 @@ Cross-project assets for the `/home/ken` AI development workspace.
 | Path | Purpose |
 |------|---------|
 | `web/chat/` | Zero-build Claude-style chat widget (`agi-chat.js` + `agi-chat.css`) |
-| `web/siteauth/` | Shared role model (`roles.json`: sysadmin, webdev, editor, music) and PHP sign-in for the A2 sites |
+| `web/siteauth/` | Shared role model (`roles.json`: sysadmin, webdev, editor, music), PHP sign-in for the A2 sites, and the signed-in badge (`badge.js`) |
+| `web/siteagent/` | The webdev Claude agent: chat at `/webdev/` that edits a site's files in its repo and publishes each request as one commit |
 | `templates/` | Copy-paste starters for new projects (`AGENTS.md`, Cursor rules) |
 | `mcp/` | MCP assets — FastMCP starter + shared GitHub MCP install |
 | `AGENTS.md` | Agent onboarding for this repo |

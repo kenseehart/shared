@@ -48,6 +48,7 @@ is one PHP file with no dependencies (PHP 7.4+).
 
 ```
 site/auth/lib/siteauth.php, roles.json   copied here by the site's deploy
+site/auth/badge.js                        copied here by the site's deploy
 site/auth/config.php                      site name, domain, users => roles
 site/auth/boot.php                        define('SITEAUTH',1); require lib; SiteAuth::boot(config)
 site/auth/index.php                       SiteAuth::handleLogin()    -> /auth/
@@ -59,6 +60,14 @@ A gated page: `require .../auth/boot.php; SiteAuth::requirePrivilege('music');`.
 centerfortheholylight.org (in `kenseehart/daime`) is the first user; its
 deploy workflow checks this repo out at a pinned commit and copies the two
 files in.
+
+## The signed-in badge (`badge.js`)
+
+`<script src="/auth/badge.js" defer></script>` on a page shows who is signed
+in at the top right; hovering shows their roles, and a click opens a menu with
+what they can open (Hinários for `music`, the Webdev agent for
+`site.publish`) and Sign out. Signed out, it shows a Sign in link. It reads
+`/auth/me.php` and nothing else.
 
 ## Tests
 
