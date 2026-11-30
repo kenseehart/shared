@@ -1,0 +1,21 @@
+{
+  "_comment": "The one role model for every Ken site. A role is a set of privileges; a person can hold several roles. sysadmin holds every privilege on every site. Read by siteauth.php (A2 sites) and mirrored by host's admin Worker (admin/src/auth.js).",
+  "privileges": {
+    "music": "Listen to the hinarios and browse their lyrics and chords",
+    "site.chat": "Ask the site's Claude agent for changes, which it makes as a draft",
+    "site.preview": "See the agent's draft before it goes live",
+    "site.publish": "Publish, discard or undo the agent's drafts",
+    "users.manage": "Change who holds which role"
+  },
+  "roles": {
+    "music": ["music"],
+    "editor": ["site.chat", "site.preview"],
+    "webdev": ["site.chat", "site.preview", "site.publish"],
+    "sysadmin": ["*"]
+  },
+  "aliases": {
+    "music user": "music",
+    "webmaster": "webdev",
+    "admin": "sysadmin"
+  }
+}

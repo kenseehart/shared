@@ -18,3 +18,8 @@ cd /home/ken/ws/shared/web/chat && python3 -m http.server 8766
 ```
 
 See **`/home/ken/ws/shared/AGENTS.md`** for integration examples.
+
+## Sign-in and roles
+
+`siteauth/`: the role model every site shares (`roles.json`) and a one-file
+PHP sign-in by emailed code for the A2 sites. See `siteauth/README.md`.

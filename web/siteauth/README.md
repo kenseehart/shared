@@ -1,0 +1,75 @@
+# siteauth: one sign-in and role model for every site
+
+*Ken, 2026-11-30: "a role-based auth system ... in a common space", `ken`
+sysadmin on all sites, a music-user privilege, and a `webdev` role that gets
+the Claude agent that edits the site.*
+
+## The role model (`roles.json`)
+
+A role is a set of privileges, and a person can hold several roles.
+
+| Role | Privileges | What it means |
+|---|---|---|
+| `music` (alias "music user") | `music` | listen to the hinarios (centerfortheholylight.org/hinarios) |
+| `editor` | `site.chat`, `site.preview` | ask the site's Claude agent for changes; see the draft |
+| `webdev` (alias `webmaster`) | + `site.publish` | the Claude agent, including publish, discard and undo |
+| `sysadmin` (alias `admin`) | everything | every privilege on every site |
+
+`roles.json` is the one definition. `siteauth.php` reads it; host's
+site-admin Worker (`kenseehart/host` `admin/src/auth.js`, the webmaster chat
+on `admin.<domain>`) uses the same names.
+
+Who holds which role is private and lives with each site: `sites.yaml` in
+`kenseehart/host` for the admin chat (`defaults.sysadmins` covers every site),
+and a site's `auth/config.php` for the PHP sign-in.
+
+## `siteauth.php`: sign-in for the A2 sites
+
+The sites are static files on A2 shared hosting, which runs PHP, so the gate
+is one PHP file with no dependencies (PHP 7.4+).
+
+- **Sign-in by emailed code.** The person types their address and gets a
+  six-digit code (10 minutes, one use, five wrong guesses void it, at most
+  one a minute and five an hour). Only addresses with a role get a code, and
+  the page says the same thing either way. No passwords exist.
+- **Session**: an HMAC-signed `__Host-` cookie (HTTPS only, HttpOnly,
+  SameSite=Lax), 30 days. The key is made on first use in
+  `~/.siteauth/<domain>/secret`, outside the web root, and never leaves the
+  server. Roles are read from the config on every request, so removing
+  someone takes effect at once.
+- **CSRF**: the forms carry a double-submit token. Redirects after sign-in
+  only go to a path on the same site.
+- **Protected files** are kept outside the web root and sent by
+  `SiteAuth::sendFile()` after a check, with Range support for audio
+  seeking. `SiteAuth::resolve()` refuses `..`, dotfiles and symlinks out of
+  the root.
+
+### Using it on a site
+
+```
+site/auth/lib/siteauth.php, roles.json   copied here by the site's deploy
+site/auth/config.php                      site name, domain, users => roles
+site/auth/boot.php                        define('SITEAUTH',1); require lib; SiteAuth::boot(config)
+site/auth/index.php                       SiteAuth::handleLogin()    -> /auth/
+site/auth/logout.php, me.php              handleLogout(), handleMe() (JSON)
+site/auth/.htaccess, lib/.htaccess        deny boot.php, config.php, lib/
+```
+
+A gated page: `require .../auth/boot.php; SiteAuth::requirePrivilege('music');`.
+centerfortheholylight.org (in `kenseehart/daime`) is the first user; its
+deploy workflow checks this repo out at a pinned commit and copies the two
+files in.
+
+## Tests
+
+```bash
+php web/siteauth/tests/siteauth_test.php
+```
+
+## Not in this version
+
+A page for a sysadmin to add people (today it is an edit to the config and a
+push), revoking one session without removing the person, and reading the
+people from `sites.yaml` directly (the next step: a Sites workflow step that
+writes `~/.siteauth/users.json` on A2 from `sites.yaml`, so one list feeds
+both the PHP sign-in and the admin chat).
