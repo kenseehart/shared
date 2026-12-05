@@ -32,6 +32,19 @@ is one PHP file with no dependencies (PHP 7.4+).
   six-digit code (10 minutes, one use, five wrong guesses void it, at most
   one a minute and five an hour). Only addresses with a role get a code, and
   the page says the same thing either way. No passwords exist.
+- **Passkeys** (WebAuthn, Ken 2026-12-05). A signed-in person adds one on
+  `/auth/` (the badge's "Passkeys" item); later "Sign in with a passkey" uses
+  it, no code. Stored per site in `~/.siteauth/<domain>/passkeys.json` (public
+  key, the email it proves, signature counter); a passkey belongs to its
+  domain, so each site has its own. ES256, Ed25519 and RS256; attestation is
+  not asked for. A person taken out of the config can't sign in with one.
+- **Sign in with Google** (OpenID Connect code flow), shown only when the
+  site has a Google client: `~/.siteauth/<domain>/google.json` =
+  `{"client_id": ..., "client_secret": ...}` (a site's deploy writes it from
+  its GitHub secrets). Google proves the email; the site's config still
+  decides whether that address has any role. One Google OAuth client can
+  serve every site: add `https://<domain>/auth/google.php` for each site as
+  an authorized redirect URI.
 - **Session**: an HMAC-signed `__Host-` cookie (HTTPS only, HttpOnly,
   SameSite=Lax), 30 days. The key is made on first use in
   `~/.siteauth/<domain>/secret`, outside the web root, and never leaves the
@@ -53,6 +66,7 @@ site/auth/config.php                      site name, domain, users => roles
 site/auth/boot.php                        define('SITEAUTH',1); require lib; SiteAuth::boot(config)
 site/auth/index.php                       SiteAuth::handleLogin()    -> /auth/
 site/auth/logout.php, me.php              handleLogout(), handleMe() (JSON)
+site/auth/passkey.php, google.php         handlePasskey() (JSON), handleGoogle()
 site/auth/.htaccess, lib/.htaccess        deny boot.php, config.php, lib/
 ```
 

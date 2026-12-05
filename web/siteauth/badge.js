@@ -10,6 +10,7 @@
   var MENU = [
     { privilege: "music", label: "Hinários", href: "/hinarios/" },
     { privilege: "site.publish", label: "Webdev agent", href: "/webdev/" },
+    { privilege: null, label: "Passkeys", href: "/auth/" },
   ];
 
   var css =
@@ -63,7 +64,7 @@
     var menu = el("div", { class: "sa-menu", role: "menu", hidden: "" });
     menu.appendChild(el("div", { class: "sa-roles" }, "Roles: " + roles));
     MENU.forEach(function (item) {
-      if (user.privileges.indexOf(item.privilege) !== -1 && location.pathname.indexOf(item.href) !== 0) {
+      if ((item.privilege === null || user.privileges.indexOf(item.privilege) !== -1) && location.pathname.indexOf(item.href) !== 0) {
         menu.appendChild(el("a", { href: item.href, role: "menuitem" }, item.label));
       }
     });

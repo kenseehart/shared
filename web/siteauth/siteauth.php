@@ -9,8 +9,10 @@
  *   SiteAuth::boot(require __DIR__ . '/config.php');
  *   SiteAuth::requirePrivilege('music');     // gate a page
  *
- * Sign-in is a six-digit code mailed to the person's address: no passwords
- * to keep or leak. The session is a cookie signed with a key that lives
+ * Sign-in is a six-digit code mailed to the person's address, a passkey
+ * (WebAuthn; add one after signing in), or Sign in with Google when the site
+ * has a Google client: no passwords to keep or leak. Each way proves an email
+ * address; the site's own config decides what that address may do. The session is a cookie signed with a key that lives
  * outside the web root; roles are looked up on every request, so removing
  * someone from the config takes effect at once.
  *
@@ -55,6 +57,9 @@ final class SiteAuth
      *   now         optional callable(): int (tests)
      *   cookies     optional array to read cookies from (tests)
      *   cookie_secure false only for a local http test server
+     *   google      optional ['client_id' => ..., 'client_secret' => ...]; if
+     *               absent, <state_dir>/google.json is read. No client, no button.
+     *   http_post   optional callable($url, array $form): ?string (tests)
      */
     public static function boot(array $config)
     {
@@ -80,11 +85,18 @@ final class SiteAuth
             'now' => null,
             'cookies' => null,
             'cookie_secure' => true,
+            'google' => null,
+            'http_post' => null,
         ];
         self::$cfg = $config;
         self::$model = self::loadModel($config['roles_file']);
         self::$cfg['people'] = self::people($config['users'], $config['sysadmins']);
         self::$secret = self::loadSecret($config['state_dir']);
+        if (self::$cfg['google'] === null) {
+            $g = @file_get_contents(self::$cfg['state_dir'] . '/google.json');
+            $g = $g ? json_decode($g, true) : null;
+            self::$cfg['google'] = is_array($g) ? $g : [];
+        }
         self::$user = false;
     }
 
@@ -365,9 +377,14 @@ final class SiteAuth
         }
         unset($rec['hash']);                            // a code works once
         self::writeCode($e, $rec);
-        self::setCookie(self::sessionCookie(), self::makeSession($e), 86400 * self::$cfg['session_days']);
-        self::$user = false;
+        self::startSession($e);
         return true;
+    }
+
+    private static function startSession($email)
+    {
+        self::setCookie(self::sessionCookie(), self::makeSession($email), 86400 * self::$cfg['session_days']);
+        self::$user = false;
     }
 
     public static function signOut()
@@ -440,9 +457,25 @@ final class SiteAuth
         $u = self::user();
         $who = $u ? '<p class="who">Signed in as <b>' . self::h($u['email']) . '</b> (' . self::h(implode(', ', $u['roles']))
             . '). <a href="logout.php">Sign out</a></p>' : '';
+        if (isset($_GET['error']) && $msg === '') {
+            $errors = [
+                'google' => "Google sign-in didn't finish. Please try again, or use another way.",
+                'google-noaccess' => 'That Google account has no access here. Use the address you were invited with.',
+                'google-unverified' => "Google hasn't verified that account's email address.",
+            ];
+            $msg = isset($errors[$_GET['error']]) ? $errors[$_GET['error']] : '';
+        }
         $hidden = '<input type="hidden" name="csrf" value="' . self::h($csrf) . '"><input type="hidden" name="next" value="' . self::h($next) . '">';
+        $other = '';
+        if ($step === 'email' && !$u) {
+            $other = '<div class="ways">'
+                . '<button type="button" id="sa-passkey" hidden>Sign in with a passkey</button>'
+                . (self::googleReady() ? '<a class="google" href="google.php?next=' . self::h(rawurlencode($next)) . '">Sign in with Google</a>' : '')
+                . '</div><p class="or">or get a code by email</p>';
+        }
+        $keys = $u ? self::passkeySection($u['email']) : '';
         if ($step === 'email') {
-            $form = '<form method="post">' . $hidden
+            $form = $other . '<form method="post">' . $hidden
                 . '<label>Email<input type="email" name="email" autocomplete="email" required autofocus value="' . self::h($email) . '"></label>'
                 . '<button>Send me a code</button></form>';
         } else {
@@ -452,7 +485,8 @@ final class SiteAuth
                 . '<form method="post">' . $hidden . '<input type="hidden" name="email" value="' . self::h($email) . '"><button class="quiet">Send a new code</button></form>'
                 . '<p><a href="?next=' . self::h(rawurlencode($next)) . '">Use another address</a></p>';
         }
-        self::page('Sign in', $who . ($msg ? '<p class="msg">' . self::h($msg) . '</p>' : '') . $form);
+        self::page($u ? 'Your sign-in' : 'Sign in', $who . ($msg ? '<p class="msg">' . self::h($msg) . '</p>' : '') . ($u ? $keys : $form)
+            . '<script>' . self::passkeyJs($csrf, $next) . '</script>');
     }
 
     public static function handleLogout()
@@ -468,6 +502,450 @@ final class SiteAuth
         self::noStore();
         header('Content-Type: application/json');
         echo json_encode(self::user());
+    }
+
+    // ------------------------------------------------------------------
+    // Passkeys (WebAuthn). A signed-in person adds one; later it signs them
+    // in without a code. Kept in <state_dir>/passkeys.json, by credential id:
+    // the email it proves, its public key, its signature counter. The
+    // challenge rides in a short-lived signed cookie, so nothing is pending
+    // on the server. Attestation is not asked for ("none"): the site trusts
+    // the key because a signed-in person added it, not because of its maker.
+    // Passkeys belong to one domain, so each site has its own.
+
+    const PASSKEY_TTL = 300;
+
+    private static function passkeyCookie() { return self::$cfg['cookie_secure'] ? '__Host-siteauth-pk' : 'siteauth-pk'; }
+
+    private static function rpId() { return strtolower(self::$cfg['domain']); }
+
+    /** Reads, or with $change rewrites under a lock, the passkey store. */
+    private static function passkeys(callable $change = null)
+    {
+        $file = self::$cfg['state_dir'] . '/passkeys.json';
+        $fh = @fopen($file, 'c+');
+        if (!$fh) throw new SiteAuthError('siteauth cannot open its passkey store');
+        @chmod($file, 0600);
+        flock($fh, $change ? LOCK_EX : LOCK_SH);
+        $raw = stream_get_contents($fh);
+        $keys = $raw ? json_decode($raw, true) : [];
+        if (!is_array($keys)) $keys = [];
+        if ($change) {
+            try {
+                $keys = $change($keys);
+            } catch (SiteAuthError $e) {
+                flock($fh, LOCK_UN);
+                fclose($fh);
+                throw $e;
+            }
+            ftruncate($fh, 0);
+            rewind($fh);
+            fwrite($fh, json_encode($keys, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+            fflush($fh);
+        }
+        flock($fh, LOCK_UN);
+        fclose($fh);
+        return $keys;
+    }
+
+    public static function passkeysOf($email)
+    {
+        return array_filter(self::passkeys(), function ($k) use ($email) { return $k['email'] === $email; });
+    }
+
+    private static function userHandle($email)
+    {
+        return substr(hash_hmac('sha256', "user|$email", self::$secret, true), 0, 32);
+    }
+
+    private static function challengeCookie($purpose, $email)
+    {
+        $c = self::b64(random_bytes(32));
+        $payload = self::b64(json_encode(['p' => $purpose, 'c' => $c, 'e' => $email, 'exp' => self::now() + self::PASSKEY_TTL]));
+        self::setCookie(self::passkeyCookie(), $payload . '.' . self::b64(hash_hmac('sha256', 'pk|' . $payload, self::$secret, true)), self::PASSKEY_TTL);
+        return $c;
+    }
+
+    private static function takeChallenge($purpose)
+    {
+        $t = self::cookie(self::passkeyCookie());
+        self::setCookie(self::passkeyCookie(), '', 0);         // a challenge works once
+        if (!$t || substr_count($t, '.') !== 1) return null;
+        list($payload, $sig) = explode('.', $t);
+        if (!hash_equals(self::b64(hash_hmac('sha256', 'pk|' . $payload, self::$secret, true)), $sig)) return null;
+        $d = json_decode((string)self::unb64($payload), true);
+        if (!is_array($d) || $d['p'] !== $purpose || $d['exp'] < self::now()) return null;
+        return $d;
+    }
+
+    /** Options for navigator.credentials.create(), for the signed-in person. */
+    public static function passkeyRegisterOptions()
+    {
+        $u = self::user();
+        if (!$u) throw new SiteAuthError('Sign in first.');
+        $exclude = [];
+        foreach (self::passkeysOf($u['email']) as $id => $k) $exclude[] = ['type' => 'public-key', 'id' => $id];
+        return [
+            'challenge' => self::challengeCookie('register', $u['email']),
+            'rp' => ['id' => self::rpId(), 'name' => self::$cfg['site_name']],
+            'user' => ['id' => self::b64(self::userHandle($u['email'])), 'name' => $u['email'], 'displayName' => $u['email']],
+            'pubKeyCredParams' => [['type' => 'public-key', 'alg' => -7], ['type' => 'public-key', 'alg' => -8], ['type' => 'public-key', 'alg' => -257]],
+            'authenticatorSelection' => ['residentKey' => 'required', 'requireResidentKey' => true, 'userVerification' => 'preferred'],
+            'attestation' => 'none',
+            'timeout' => self::PASSKEY_TTL * 1000,
+            'excludeCredentials' => $exclude,
+        ];
+    }
+
+    /** Checks a new credential from the signed-in person and stores it. Returns its id. */
+    public static function passkeyRegister(array $cred, $label = '')
+    {
+        $u = self::user();
+        $ch = self::takeChallenge('register');
+        if (!$u || !$ch || $ch['e'] !== $u['email']) throw new SiteAuthError('That request expired. Please try again.');
+        self::checkClientData($cred, 'webauthn.create', $ch['c']);
+        $att = self::cbor((string)self::unb64((string)($cred['attestationObject'] ?? '')));
+        if (!is_array($att) || !isset($att['authData'])) throw new SiteAuthError('The passkey sent something unexpected.');
+        $ad = self::authData($att['authData'], true);
+        $id = self::b64($ad['credId']);
+        if (!isset($cred['rawId']) || !hash_equals($id, (string)$cred['rawId'])) throw new SiteAuthError('The passkey sent something unexpected.');
+        $key = self::coseKey($ad['cose']);
+        $email = $u['email'];
+        $now = self::now();
+        $label = trim(preg_replace('/[\x00-\x1f]/', '', (string)$label));
+        self::passkeys(function ($keys) use ($id, $key, $email, $ad, $label, $now) {
+            if (isset($keys[$id])) throw new SiteAuthError('That passkey is already added.');
+            $keys[$id] = $key + ['email' => $email, 'count' => $ad['count'], 'added' => $now,
+                                 'label' => substr($label !== '' ? $label : 'Passkey', 0, 60), 'used' => null];
+            return $keys;
+        });
+        return $id;
+    }
+
+    /** Options for navigator.credentials.get(): any passkey saved for this site. */
+    public static function passkeyLoginOptions()
+    {
+        return ['challenge' => self::challengeCookie('login', ''), 'rpId' => self::rpId(),
+                'userVerification' => 'preferred', 'timeout' => self::PASSKEY_TTL * 1000, 'allowCredentials' => []];
+    }
+
+    /** Checks an assertion; signs in and returns the email, or throws. */
+    public static function passkeyLogin(array $cred)
+    {
+        $ch = self::takeChallenge('login');
+        if (!$ch) throw new SiteAuthError('That request expired. Please try again.');
+        $client = self::checkClientData($cred, 'webauthn.get', $ch['c']);
+        $id = (string)($cred['rawId'] ?? '');
+        $keys = self::passkeys();
+        if ($id === '' || !isset($keys[$id])) throw new SiteAuthError('This passkey is not set up on this site. Sign in with a code, then add it.');
+        $k = $keys[$id];
+        $authData = (string)self::unb64((string)($cred['authenticatorData'] ?? ''));
+        $ad = self::authData($authData, false);
+        $sig = (string)self::unb64((string)($cred['signature'] ?? ''));
+        if (!self::verifySig($k, $authData . hash('sha256', $client, true), $sig)) throw new SiteAuthError('The passkey could not be checked.');
+        if (($k['count'] > 0 || $ad['count'] > 0) && $ad['count'] <= $k['count']) throw new SiteAuthError('This passkey looks copied, so it was refused.');
+        $email = $k['email'];
+        if (!isset(self::$cfg['people'][$email])) throw new SiteAuthError('That address has no access here now.');
+        $now = self::now();
+        self::passkeys(function ($keys) use ($id, $ad, $now) {
+            if (isset($keys[$id])) { $keys[$id]['count'] = $ad['count']; $keys[$id]['used'] = $now; }
+            return $keys;
+        });
+        self::startSession($email);
+        return $email;
+    }
+
+    public static function passkeyRemove($id)
+    {
+        $u = self::user();
+        if (!$u) throw new SiteAuthError('Sign in first.');
+        $email = $u['email'];
+        self::passkeys(function ($keys) use ($id, $email) {
+            if (isset($keys[$id]) && $keys[$id]['email'] === $email) unset($keys[$id]);
+            return $keys;
+        });
+    }
+
+    /** JSON endpoint for the sign-in page's script: auth/passkey.php. */
+    public static function handlePasskey()
+    {
+        self::noStore();
+        header('Content-Type: application/json');
+        try {
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') throw new SiteAuthError('POST only');
+            $body = json_decode((string)file_get_contents('php://input'), true);
+            if (!is_array($body)) throw new SiteAuthError('Bad request.');
+            $t = self::cookie(self::csrfCookie());
+            $hdr = isset($_SERVER['HTTP_X_SITEAUTH_CSRF']) ? (string)$_SERVER['HTTP_X_SITEAUTH_CSRF'] : '';
+            if (!$t || !hash_equals($t, $hdr)) throw new SiteAuthError('This page expired. Please reload it.');
+            echo json_encode(self::passkeyOp($body));
+        } catch (SiteAuthError $e) {
+            http_response_code(400);
+            echo json_encode(['error' => $e->getMessage()]);
+        }
+    }
+
+    public static function passkeyOp(array $body)
+    {
+        $op = (string)($body['op'] ?? '');
+        if ($op === 'register-options') return self::passkeyRegisterOptions();
+        if ($op === 'register') return ['id' => self::passkeyRegister((array)($body['credential'] ?? []), (string)($body['label'] ?? ''))];
+        if ($op === 'login-options') return self::passkeyLoginOptions();
+        if ($op === 'login') return ['email' => self::passkeyLogin((array)($body['credential'] ?? []))];
+        if ($op === 'remove') { self::passkeyRemove((string)($body['id'] ?? '')); return ['ok' => true]; }
+        throw new SiteAuthError('Unknown request.');
+    }
+
+    private static function checkClientData(array $cred, $type, $challenge)
+    {
+        $raw = (string)self::unb64((string)($cred['clientDataJSON'] ?? ''));
+        $c = json_decode($raw, true);
+        if (!is_array($c) || ($c['type'] ?? '') !== $type) throw new SiteAuthError('The passkey sent something unexpected.');
+        if (!hash_equals($challenge, (string)($c['challenge'] ?? ''))) throw new SiteAuthError('That request expired. Please try again.');
+        $o = parse_url((string)($c['origin'] ?? ''));
+        $host = strtolower($o['host'] ?? '');
+        $scheme = $o['scheme'] ?? '';
+        $rp = self::rpId();
+        if (($scheme !== 'https' && self::$cfg['cookie_secure']) || ($host !== $rp && substr($host, -strlen($rp) - 1) !== '.' . $rp)
+            || !empty($c['crossOrigin'])) {
+            throw new SiteAuthError('That passkey request came from another site.');
+        }
+        return $raw;
+    }
+
+    private static function authData($d, $withKey)
+    {
+        if (strlen($d) < 37) throw new SiteAuthError('The passkey sent something unexpected.');
+        if (!hash_equals(hash('sha256', self::rpId(), true), substr($d, 0, 32))) throw new SiteAuthError('That passkey is for another site.');
+        $flags = ord($d[32]);
+        if (!($flags & 0x01)) throw new SiteAuthError('The passkey was used without anyone present.');
+        $out = ['flags' => $flags, 'count' => unpack('N', substr($d, 33, 4))[1]];
+        if ($withKey) {
+            if (!($flags & 0x40) || strlen($d) < 55) throw new SiteAuthError('The passkey sent no key.');
+            $len = unpack('n', substr($d, 53, 2))[1];
+            $out['credId'] = substr($d, 55, $len);
+            $pos = 55 + $len;
+            $out['cose'] = self::cbor($d, $pos);
+            if (strlen($out['credId']) !== $len || $len === 0 || !is_array($out['cose'])) throw new SiteAuthError('The passkey sent something unexpected.');
+        }
+        return $out;
+    }
+
+    /** COSE public key => ['alg', 'pem'] (ES256, RS256) or ['alg', 'raw'] (Ed25519). */
+    private static function coseKey(array $k)
+    {
+        $kty = $k[1] ?? null;
+        $alg = $k[3] ?? null;
+        if ($kty === 2 && $alg === -7 && ($k[-1] ?? null) === 1 && strlen($k[-2] ?? '') === 32 && strlen($k[-3] ?? '') === 32) {
+            $der = hex2bin('3059301306072a8648ce3d020106082a8648ce3d030107034200') . "\x04" . $k[-2] . $k[-3];
+            return ['alg' => -7, 'pem' => self::pem($der)];
+        }
+        if ($kty === 3 && $alg === -257 && strlen($k[-1] ?? '') >= 256 && ($k[-2] ?? '') !== '') {
+            $int = function ($b) { $b = ltrim($b, "\0"); if (ord($b[0]) & 0x80) $b = "\0" . $b; return "\x02" . self::derLen(strlen($b)) . $b; };
+            $rsa = $int($k[-1]) . $int($k[-2]);
+            $rsa = "\x30" . self::derLen(strlen($rsa)) . $rsa;
+            $bits = "\x03" . self::derLen(strlen($rsa) + 1) . "\0" . $rsa;
+            $algId = hex2bin('300d06092a864886f70d0101010500');
+            $der = "\x30" . self::derLen(strlen($algId) + strlen($bits)) . $algId . $bits;
+            return ['alg' => -257, 'pem' => self::pem($der)];
+        }
+        if ($kty === 1 && $alg === -8 && ($k[-1] ?? null) === 6 && strlen($k[-2] ?? '') === 32) {
+            return ['alg' => -8, 'raw' => self::b64($k[-2])];
+        }
+        throw new SiteAuthError('This kind of passkey is not supported here.');
+    }
+
+    private static function derLen($n)
+    {
+        if ($n < 128) return chr($n);
+        $b = ltrim(pack('N', $n), "\0");
+        return chr(0x80 | strlen($b)) . $b;
+    }
+
+    private static function pem($der)
+    {
+        return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n";
+    }
+
+    private static function verifySig(array $k, $data, $sig)
+    {
+        if ($sig === '') return false;
+        if ($k['alg'] === -8) {
+            return function_exists('sodium_crypto_sign_verify_detached') && strlen($sig) === 64
+                && sodium_crypto_sign_verify_detached($sig, $data, (string)self::unb64($k['raw']));
+        }
+        $pub = openssl_pkey_get_public($k['pem']);
+        return $pub !== false && openssl_verify($data, $sig, $pub, OPENSSL_ALGO_SHA256) === 1;
+    }
+
+    /** A small CBOR reader: enough for WebAuthn (ints, strings, arrays, maps). */
+    private static function cbor($s, &$pos = 0)
+    {
+        if ($pos >= strlen($s)) throw new SiteAuthError('The passkey sent something unexpected.');
+        $b = ord($s[$pos++]);
+        $major = $b >> 5;
+        $info = $b & 0x1f;
+        if ($major === 7) {
+            if ($info === 20) return false;
+            if ($info === 21) return true;
+            if ($info === 22 || $info === 23) return null;
+            throw new SiteAuthError('The passkey sent something unexpected.');
+        }
+        if ($info < 24) $n = $info;
+        elseif ($info === 24) $n = ord($s[$pos++]);
+        elseif ($info === 25) { $n = unpack('n', substr($s, $pos, 2))[1]; $pos += 2; }
+        elseif ($info === 26) { $n = unpack('N', substr($s, $pos, 4))[1]; $pos += 4; }
+        elseif ($info === 27) { $n = unpack('J', substr($s, $pos, 8))[1]; $pos += 8; }
+        else throw new SiteAuthError('The passkey sent something unexpected.');
+        switch ($major) {
+            case 0: return $n;
+            case 1: return -1 - $n;
+            case 2: case 3:
+                if ($n < 0 || $pos + $n > strlen($s)) throw new SiteAuthError('The passkey sent something unexpected.');
+                $v = substr($s, $pos, $n); $pos += $n; return $v;
+            case 4:
+                if ($n > 1000) throw new SiteAuthError('The passkey sent something unexpected.');
+                $a = []; for ($i = 0; $i < $n; $i++) $a[] = self::cbor($s, $pos); return $a;
+            case 5:
+                if ($n > 1000) throw new SiteAuthError('The passkey sent something unexpected.');
+                $m = []; for ($i = 0; $i < $n; $i++) { $key = self::cbor($s, $pos); if (!is_int($key) && !is_string($key)) throw new SiteAuthError('The passkey sent something unexpected.'); $m[$key] = self::cbor($s, $pos); } return $m;
+            case 6: return self::cbor($s, $pos);                   // a tag: take the value
+        }
+        throw new SiteAuthError('The passkey sent something unexpected.');
+    }
+
+    private static function passkeySection($email)
+    {
+        $rows = '';
+        foreach (self::passkeysOf($email) as $id => $k) {
+            $rows .= '<li>' . self::h($k['label']) . ' <span class="muted">added ' . gmdate('M j, Y', $k['added'])
+                . ($k['used'] ? ', last used ' . gmdate('M j, Y', $k['used']) : '') . '</span> '
+                . '<button type="button" class="quiet sa-remove" data-id="' . self::h($id) . '">Remove</button></li>';
+        }
+        return '<h2>Passkeys</h2><p class="muted">A passkey signs you in here with your fingerprint, face or device PIN, with no emailed code. Each site keeps its own.</p>'
+            . ($rows ? '<ul class="keys">' . $rows . '</ul>' : '<p class="muted" id="sa-none">You have no passkey on this site yet.</p>')
+            . '<button type="button" id="sa-add" hidden>Add a passkey</button><p class="msg" id="sa-msg"></p>'
+            . '<p><a href="/">Back to the site</a></p>';
+    }
+
+    private static function passkeyJs($csrf, $next)
+    {
+        return 'var SA_CSRF=' . json_encode($csrf) . ',SA_NEXT=' . json_encode($next) . ';' . <<<'JS'
+(function(){
+var $=function(i){return document.getElementById(i)};
+var b64=function(buf){var s='',a=new Uint8Array(buf);for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')};
+var unb64=function(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer};
+var call=function(op,extra){var body=Object.assign({op:op},extra||{});return fetch('passkey.php',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-SiteAuth-CSRF':SA_CSRF},body:JSON.stringify(body)}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||'Something went wrong.');return j})})};
+var say=function(t){var m=$('sa-msg');if(!m){m=document.createElement('p');m.className='msg';m.id='sa-msg';var w=document.querySelector('.ways');w.parentNode.insertBefore(m,w)}m.textContent=t};
+if(!window.PublicKeyCredential||!navigator.credentials)return;
+var login=$('sa-passkey');
+if(login){login.hidden=false;login.onclick=function(){call('login-options').then(function(o){o.challenge=unb64(o.challenge);return navigator.credentials.get({publicKey:o})}).then(function(c){return call('login',{credential:{rawId:b64(c.rawId),clientDataJSON:b64(c.response.clientDataJSON),authenticatorData:b64(c.response.authenticatorData),signature:b64(c.response.signature)}})}).then(function(){location.href=SA_NEXT}).catch(function(e){say(e.name==='NotAllowedError'?'Passkey sign-in was cancelled.':e.message)})}}
+var add=$('sa-add');
+if(add){add.hidden=false;add.onclick=function(){call('register-options').then(function(o){o.challenge=unb64(o.challenge);o.user.id=unb64(o.user.id);o.excludeCredentials=o.excludeCredentials.map(function(x){return{type:x.type,id:unb64(x.id)}});return navigator.credentials.create({publicKey:o})}).then(function(c){var ua=(navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||'';return call('register',{label:'Passkey'+(ua?' on '+ua:''),credential:{rawId:b64(c.rawId),clientDataJSON:b64(c.response.clientDataJSON),attestationObject:b64(c.response.attestationObject)}})}).then(function(){location.reload()}).catch(function(e){say(e.name==='NotAllowedError'||e.name==='InvalidStateError'?'No passkey was added.':e.message)})}}
+document.querySelectorAll('.sa-remove').forEach(function(b){b.onclick=function(){if(!confirm('Remove this passkey from this site?'))return;call('remove',{id:b.dataset.id}).then(function(){location.reload()}).catch(function(e){say(e.message)})}});
+})();
+JS;
+    }
+
+    // ------------------------------------------------------------------
+    // Sign in with Google (OpenID Connect, authorization code flow). The ID
+    // token comes straight from Google's token endpoint over TLS, which OIDC
+    // allows in place of checking its signature; its issuer, audience,
+    // expiry and nonce are still checked, and the email must be verified.
+
+    private static function oidcCookie() { return self::$cfg['cookie_secure'] ? '__Host-siteauth-oidc' : 'siteauth-oidc'; }
+
+    /** @var string */
+    private static $lastNext = '/';
+
+    public static function googleReady()
+    {
+        $g = self::$cfg['google'];
+        return !empty($g['client_id']) && !empty($g['client_secret']);
+    }
+
+    public static function googleRedirectUri()
+    {
+        return 'https://' . self::rpId() . self::$cfg['auth_path'] . '/google.php';
+    }
+
+    /** The URL that starts a Google sign-in (and sets its state cookie). */
+    public static function googleStart($next)
+    {
+        $state = self::b64(random_bytes(24));
+        $nonce = self::b64(random_bytes(24));
+        $payload = self::b64(json_encode(['s' => $state, 'n' => $nonce, 'next' => self::safeNext($next), 'exp' => self::now() + 600]));
+        self::setCookie(self::oidcCookie(), $payload . '.' . self::b64(hash_hmac('sha256', 'oidc|' . $payload, self::$secret, true)), 600);
+        return 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query([
+            'client_id' => self::$cfg['google']['client_id'], 'redirect_uri' => self::googleRedirectUri(),
+            'response_type' => 'code', 'scope' => 'openid email', 'state' => $state, 'nonce' => $nonce,
+            'prompt' => 'select_account',
+        ]);
+    }
+
+    /** auth/google.php: starts the Google sign-in, or finishes it. */
+    public static function handleGoogle()
+    {
+        self::noStore();
+        if (!self::googleReady()) self::googleBack('google');
+        if (!isset($_GET['code']) && !isset($_GET['error'])) {
+            header('Location: ' . self::googleStart(isset($_GET['next']) ? $_GET['next'] : '/'), true, 303);
+            exit;
+        }
+        $r = self::googleFinish($_GET);
+        if ($r !== 'ok') self::googleBack($r);
+        header('Location: ' . self::$lastNext, true, 303);
+        exit;
+    }
+
+    private static function googleBack($err)
+    {
+        header('Location: ' . self::$cfg['auth_path'] . '/?error=' . rawurlencode($err), true, 303);
+        exit;
+    }
+
+    /** Checks Google's answer and signs in: 'ok', or 'google', 'google-unverified', 'google-noaccess'. */
+    public static function googleFinish(array $q)
+    {
+        $t = self::cookie(self::oidcCookie());
+        self::setCookie(self::oidcCookie(), '', 0);
+        if (!$t || substr_count($t, '.') !== 1 || empty($q['code']) || empty($q['state'])) return 'google';
+        list($payload, $sig) = explode('.', $t);
+        if (!hash_equals(self::b64(hash_hmac('sha256', 'oidc|' . $payload, self::$secret, true)), $sig)) return 'google';
+        $d = json_decode((string)self::unb64($payload), true);
+        if (!is_array($d) || $d['exp'] < self::now() || !hash_equals($d['s'], (string)$q['state'])) return 'google';
+        self::$lastNext = self::safeNext($d['next']);
+        $g = self::$cfg['google'];
+        $resp = self::httpPost('https://oauth2.googleapis.com/token', [
+            'code' => (string)$q['code'], 'client_id' => $g['client_id'], 'client_secret' => $g['client_secret'],
+            'redirect_uri' => self::googleRedirectUri(), 'grant_type' => 'authorization_code',
+        ]);
+        $tok = $resp ? json_decode($resp, true) : null;
+        if (!is_array($tok) || empty($tok['id_token']) || substr_count($tok['id_token'], '.') !== 2) return 'google';
+        $claims = json_decode((string)self::unb64(explode('.', $tok['id_token'])[1]), true);
+        if (!is_array($claims)) return 'google';
+        $aud = (array)($claims['aud'] ?? []);
+        if (!in_array($claims['iss'] ?? '', ['https://accounts.google.com', 'accounts.google.com'], true)
+            || !in_array($g['client_id'], $aud, true) || ($claims['exp'] ?? 0) < self::now()
+            || !hash_equals($d['n'], (string)($claims['nonce'] ?? ''))) return 'google';
+        $verified = $claims['email_verified'] ?? false;
+        if ($verified !== true && $verified !== 'true') return 'google-unverified';
+        $email = self::normalEmail($claims['email'] ?? '');
+        if ($email === null || !isset(self::$cfg['people'][$email])) return 'google-noaccess';
+        self::startSession($email);
+        return 'ok';
+    }
+
+    private static function httpPost($url, array $form)
+    {
+        if (self::$cfg['http_post']) return (self::$cfg['http_post'])($url, $form);
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => http_build_query($form),
+            CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_SSL_VERIFYPEER => true]);
+        $out = curl_exec($ch);
+        $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        return ($out !== false && $code === 200) ? $out : null;
     }
 
     // ------------------------------------------------------------------
@@ -568,7 +1046,11 @@ final class SiteAuth
             . '.site{color:var(--muted);margin:0 0 1.5rem}label{display:block;margin:1rem 0}'
             . 'input{display:block;width:100%;box-sizing:border-box;margin-top:.3rem;padding:.6rem;font:inherit;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit}'
             . 'button{font:inherit;padding:.55rem 1.1rem;border-radius:6px;border:0;background:var(--accent);color:var(--bg);cursor:pointer;margin:.3rem 0}'
-            . 'button.quiet{background:transparent;color:var(--accent);padding-left:0}a{color:var(--accent)}.msg,.who{color:var(--muted)}'
+            . 'button.quiet{background:transparent;color:var(--accent);padding-left:0}a{color:var(--accent)}.msg,.who,.muted{color:var(--muted)}'
+            . 'h2{font-weight:normal;font-size:1.2rem;margin:1.8rem 0 .3rem}.keys{padding-left:1.1rem}.keys li{margin:.4rem 0}'
+            . '.ways{display:flex;flex-direction:column;gap:.5rem;margin:1rem 0}.ways button,.ways a.google{display:block;text-align:center;width:100%;box-sizing:border-box}'
+            . 'a.google{padding:.55rem 1.1rem;border-radius:6px;border:1px solid var(--line);text-decoration:none;color:var(--fg)}'
+            . '.or{color:var(--muted);text-align:center;font-size:.9rem;margin:1.2rem 0 0}'
             . "</style></head><body><main><h1>" . self::h($title) . "</h1><p class=\"site\"><a href=\"/\">$site</a></p>$bodyHtml</main></body></html>";
     }
 }
