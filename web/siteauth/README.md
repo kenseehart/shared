@@ -83,6 +83,13 @@ what they can open (Hinários for `music`, the Webdev agent for
 `site.publish`) and Sign out. Signed out, it shows a Sign in link. It reads
 `/auth/me.php` and nothing else.
 
+A page with a toolbar can give the badge a place in it, so it never floats over
+a button: put an empty element with the attribute `data-siteauth-badge` where
+it belongs (`<span data-siteauth-badge></span>`). The badge then sits there as
+an ordinary item; the page may restyle `.sa-pill` inside it to match its own
+buttons. Without that element it floats at the top right as before. It is
+never printed.
+
 ## Tests
 
 ```bash
