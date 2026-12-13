@@ -3,11 +3,12 @@
 Rules files for topics that apply to every one of Ken's projects. Claude Code loads `*.md` from
 `~/.claude/rules/` (every project on that machine) and from a repo's own `.claude/rules/`. A file with a
 `paths:` front-matter list loads only when Claude reads a matching file; one without loads every session,
-so keep those short.
+so keep those short. Project-specific topics go in each repo's own `.claude/rules/` with `paths:`.
 
 | File | Loads | Topic |
 |---|---|---|
 | `git-branches.md` | always (git work has no file path to key on) | branch policy: trunk, `wip/` names, merge within 2 days, daily sweep |
+| `cyberpower-queue.md` | always (a pointer, ~400 B; queue work has no file path to key on) | read `queue/RULES.md` in kenseehart/host before touching the cyberpower queue |
 
 How projects pick them up:
 
