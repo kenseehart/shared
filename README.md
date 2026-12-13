@@ -11,6 +11,7 @@ Cross-project assets for the `/home/ken` AI development workspace.
 | `web/siteagent/` | The webdev Claude agent: chat at `/webdev/` that edits a site's files in its repo and publishes each request as one commit |
 | `templates/` | Copy-paste starters for new projects (`AGENTS.md`, Cursor rules) |
 | `mcp/` | MCP assets — FastMCP starter + shared GitHub MCP install |
+| `jobprogress/` | `@progress` / `@checkpoint` log lines for long jobs: the format, a writer, a reader (stdlib only); the cyberpower queue reads them |
 | `AGENTS.md` | Agent onboarding for this repo |
 
 ## Usage in a web project
