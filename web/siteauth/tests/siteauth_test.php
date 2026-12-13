@@ -84,7 +84,7 @@ check($sent < 8, 'at most five codes an hour');
 // sysadmin holds every privilege.
 $c = $config; $c['cookies'] = ['__Host-siteauth' => SiteAuth::makeSession('ken@example.org')];
 SiteAuth::boot($c);
-$all = ['music', 'site.chat', 'site.preview', 'site.publish', 'users.manage'];
+$all = ['music', 'emorph', 'site.chat', 'site.preview', 'site.publish', 'users.manage'];
 check(array_reduce($all, function ($ok, $p) { return $ok && SiteAuth::can($p); }, true), 'sysadmin can do everything');
 $c['cookies'] = ['__Host-siteauth' => SiteAuth::makeSession('dev@example.org')];
 SiteAuth::boot($c);
