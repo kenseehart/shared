@@ -1,6 +1,6 @@
 # A site's Deploy workflow: copy to .github/workflows/deploy.yml, replace SHARED_SHA with a commit of
 # kenseehart/shared, add the site's build steps where marked, and set paths to what the site is built
-# from. Policy: kenseehart/shared claude-rules/site-deploy.md.
+# from. Policy: kenseehart/shared claude-rules/deploy-policy.md.
 #   push to main          -> stage.<domain> (noindex), and marks the commit site-deploy/stage
 #   Run workflow: release -> tags main's newest stage-passed commit deploy-YYYYMMDD-HHMM, deploys it live
 #   Run workflow: preview -> what a release would change, changing nothing

@@ -4,7 +4,7 @@
 The one deploy for every site (Ken, 2026-12-13: "I want a unified policy"; then "let's go with the
 tags", "add stage subdomains"). The composite action next to this file (action.yml) runs it; each
 site repo calls that action at a pinned commit of kenseehart/shared. Policy:
-claude-rules/site-deploy.md.
+claude-rules/deploy-policy.md.
 
     site_deploy.py plan       # what this run does (event, ref, MODE, TAG); checks out the commit
     site_deploy.py MANIFEST --target=stage|live [--preview] [--release] [--allow-mass-delete]

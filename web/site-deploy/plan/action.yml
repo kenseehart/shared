@@ -2,7 +2,7 @@ name: Site deploy plan
 description: >-
   First step of a site's Deploy workflow, right after actions/checkout (fetch-depth 0): decides
   whether this run deploys stage or live, and for a release, preview or rollback checks out the
-  commit to deploy. Policy: kenseehart/shared claude-rules/site-deploy.md.
+  commit to deploy. Policy: kenseehart/shared claude-rules/deploy-policy.md.
 
 inputs:
   mode:

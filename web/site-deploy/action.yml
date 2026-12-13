@@ -3,7 +3,7 @@ description: >-
   Deploy one of Ken's web sites to A2: stage.<domain> from main, the live site from a deploy-* tag
   (rsync -rlpcz over SSH with a per-site, per-tier rrsync-confined key, verified from the origin,
   Cloudflare purged when proxied). Runs after the site's plan step and its build steps.
-  Policy: kenseehart/shared claude-rules/site-deploy.md.
+  Policy: kenseehart/shared claude-rules/deploy-policy.md.
 
 inputs:
   manifest:

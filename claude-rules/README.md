@@ -9,7 +9,7 @@ so keep those short. Project-specific topics go in each repo's own `.claude/rule
 |---|---|---|
 | `git-branches.md` | always (git work has no file path to key on) | branch policy: trunk, `wip/` names, merge within 2 days, daily sweep |
 | `cyberpower-queue.md` | always (a pointer, ~400 B; queue work has no file path to key on) | read `queue/RULES.md` in kenseehart/host before touching the cyberpower queue |
-| `site-deploy.md` | when a site's `host.yaml`, deploy workflow or `site/` is touched | stage from main, live by `deploy-*` tag release, rollback, the shared action |
+| `deploy-policy.md` | when a site's `host.yaml`, deploy workflow or `site/` is touched | stage from main, live by `deploy-*` tag release, rollback, the shared action |
 
 How projects pick them up:
 

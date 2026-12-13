@@ -2,7 +2,7 @@
 
 The one deploy for every one of Ken's web sites (Ken, 2026-12-13): stage from main, live from a
 `deploy-*` tag, by rsync to A2 with a per-site, per-tier rrsync-confined key. The policy for
-sessions is `claude-rules/site-deploy.md`; the design and the risks it guards against are in the
+sessions is `claude-rules/deploy-policy.md`; the design and the risks it guards against are in the
 "Unified website deploy policy" doc (Dec 13).
 
 | Piece | What it is |
