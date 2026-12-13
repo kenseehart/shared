@@ -33,6 +33,11 @@ Do **not** pull in Vue, RabbitMQ, or Docker from agi.green for new sites.
 | `AGENTS.project.md` | Starter agent doc — copy to `<project>/AGENTS.md` |
 | `project.mdc` | Cursor rule — copy to `<project>/.cursor/rules/<name>.mdc` |
 
+## Claude Code rules (`claude-rules/`)
+
+Rules files for topics every project shares (start: `git-branches.md`, the branch policy). Edit them here;
+`claude-rules/README.md` says how a machine or a repo picks them up.
+
 ## MCP (`mcp/`)
 
 | Path | Role |
