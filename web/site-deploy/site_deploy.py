@@ -234,9 +234,22 @@ def check_ref(target: str, preview: bool) -> str:
     return sha
 
 
-def lfs_pointers(folder: Path) -> list[str]:
+def sent_files(folder: Path, excludes: list[str]) -> list[Path]:
+    """The files rsync would upload from folder, with the manifest's excludes (rsync's own matching)."""
+    with tempfile.TemporaryDirectory() as empty:
+        args = ["rsync", "-rn", "--out-format=%n"]
+        for pattern in excludes:
+            args += ["--exclude", pattern]
+        proc = subprocess.run(args + [f"{folder}/", f"{empty}/"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise DeployError(f"rsync could not list {folder}: {proc.stderr.strip()}")
+    return [folder / n for n in proc.stdout.splitlines() if n and not n.endswith("/")]
+
+
+def lfs_pointers(folder: Path, excludes: list[str] = ()) -> list[str]:
+    """Uploaded files that are Git LFS pointers; an excluded file is never uploaded, so never counts."""
     bad = []
-    for p in folder.rglob("*"):
+    for p in sent_files(folder, list(excludes)):
         if p.is_file() and not p.is_symlink() and p.stat().st_size < 1024:
             with p.open("rb") as f:
                 if f.read(len(LFS_MAGIC)) == LFS_MAGIC:
@@ -466,7 +479,7 @@ def deploy(manifest: Path, target: str, preview: bool, allow_mass_delete: bool) 
             raise DeployError(f"local folder not found: {folder.local}")
         if count_files(folder.local) == 0:
             raise DeployError(f"{folder.local} is empty: refusing to deploy (and delete) nothing")
-        bad = lfs_pointers(folder.local)
+        bad = lfs_pointers(folder.local, site.excludes)
         if bad:
             raise DeployError(f"Git LFS pointers, not content (check out with lfs: true): {', '.join(bad[:10])}")
     remote = Remote(site, target)

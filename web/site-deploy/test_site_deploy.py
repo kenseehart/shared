@@ -134,6 +134,9 @@ def test_refusals(tmp_path, server):
                                          "site/big.png": "version https://git-lfs.github.com/spec/v1\noid sha256:ab\n"})
     with pytest.raises(sd.DeployError, match="LFS"):
         sd.deploy(m, "live", False, False)
+    # An excluded pointer is never uploaded, so it does not stop the deploy.
+    assert sd.lfs_pointers(tmp_path / "l/site", ["*.png"]) == []
+    assert sd.lfs_pointers(tmp_path / "l/site") == ["big.png"]
     for bad in ("~/example.com", "/home/zillions/example.com", "../other", "a b"):
         with pytest.raises(sd.DeployError):
             sd.clean_remote(bad)
