@@ -13,5 +13,5 @@ How projects pick them up:
 
 - **On a machine of Ken's** (local Claude Code): `mkdir -p ~/.claude/rules && ln -sf ~/ws/shared/claude-rules/*.md ~/.claude/rules/`
   (README.md is linked too and is harmless; remove it if you like). `git pull` here updates them.
-- **Cloud sessions** see only the repo they clone, so a repo that agents work on in the cloud needs a copy
-  in its own `.claude/rules/`. Copy from here; this folder is the one to edit.
+- **Every repo** (what cloud sessions see): kenseehart/host `tools/rules-sync` copies these files into each
+  listed repo's `.claude/rules/` once a day on the cyberpower queue, marked as generated. Edit them only here.
