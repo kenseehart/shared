@@ -1,0 +1,104 @@
+name: Site deploy
+description: >-
+  Deploy one of Ken's web sites to A2: stage.<domain> from main, the live site from a deploy-* tag
+  (rsync -rlpcz over SSH with a per-site, per-tier rrsync-confined key, verified from the origin,
+  Cloudflare purged when proxied). Runs after the site's plan step and its build steps.
+  Policy: kenseehart/shared claude-rules/site-deploy.md.
+
+inputs:
+  manifest:
+    description: The site's host.yaml, relative to the repo root
+    default: host.yaml
+  target:
+    description: stage or live (the plan step's output)
+    required: true
+  preview:
+    description: "'true' lists what would change on the server and changes nothing"
+    default: 'false'
+  release:
+    description: "'true': tag the checked-out commit deploy-YYYYMMDD-HHMM, push the tag, deploy it live"
+    default: 'false'
+  rollback-tag:
+    description: The deploy-* tag a rollback deploys (the plan step's tag output)
+    default: ''
+  allow-mass-delete:
+    description: "'true' allows deleting more than a quarter of the server's files"
+    default: 'false'
+  ssh-private-key:
+    description: >-
+      The target's key: secrets.SSH_PRIVATE_KEY for live, secrets.STAGE_SSH_PRIVATE_KEY for stage
+      (set by kenseehart/host's Sites workflow)
+    required: true
+  ssh-host:
+    description: secrets.HOST_SSH_HOST (used when host.yaml has no static.ssh_host)
+    default: ''
+  ssh-user:
+    description: secrets.HOST_SSH_USER (used when host.yaml has no static.ssh_user)
+    default: ''
+  cloudflare-api-token:
+    description: secrets.CLOUDFLARE_PURGE_TOKEN; needed for a live deploy when host.yaml says proxied
+    default: ''
+  cloudflare-zone-id:
+    description: Optional; else looked up by the domain
+    default: ''
+  github-token:
+    description: Sets and reads the site-deploy/stage commit status
+    default: ${{ github.token }}
+
+outputs:
+  changes:
+    description: Files uploaded or deleted (would be, in a preview)
+    value: ${{ steps.deploy.outputs.changes }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      id: py
+      with:
+        python-version: '3.12'
+        update-environment: false
+
+    - name: Install PyYAML
+      shell: bash
+      run: '"${{ steps.py.outputs.python-path }}" -m pip install --quiet pyyaml==6.0.2'
+
+    - name: Deploy key
+      shell: bash
+      env:
+        SSH_PRIVATE_KEY: ${{ inputs.ssh-private-key }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        if [ -z "$SSH_PRIVATE_KEY" ]; then
+          secret=STAGE_SSH_PRIVATE_KEY; [ "$TARGET" = live ] && secret=SSH_PRIVATE_KEY
+          echo "::error::The $secret secret is not set on this repo. Re-run kenseehart/host's Sites workflow (step: secrets) for this site."
+          exit 1
+        fi
+        mkdir -p ~/.ssh
+        umask 077
+        printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/site_deploy_key
+
+    - name: Sync, purge, verify
+      id: deploy
+      shell: bash
+      env:
+        SSH_HOST: ${{ inputs.ssh-host }}
+        SSH_USER: ${{ inputs.ssh-user }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ZONE_ID: ${{ inputs.cloudflare-zone-id }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        ROLLBACK_TAG: ${{ inputs.rollback-tag }}
+        MANIFEST: ${{ inputs.manifest }}
+        TARGET: ${{ inputs.target }}
+        PREVIEW: ${{ inputs.preview }}
+        RELEASE: ${{ inputs.release }}
+        MASS: ${{ inputs.allow-mass-delete }}
+        PY: ${{ steps.py.outputs.python-path }}
+      run: |
+        export SSH_KEY_FILE="$HOME/.ssh/site_deploy_key"
+        flags=("--target=$TARGET")
+        for pair in "PREVIEW:--preview" "RELEASE:--release" "MASS:--allow-mass-delete"; do
+          var=${pair%%:*}; flag=${pair#*:}
+          case "${!var}" in true) flags+=("$flag") ;; false|'') ;; *) echo "::error::$var is '${!var}', not true or false"; exit 1 ;; esac
+        done
+        "$PY" -I "$GITHUB_ACTION_PATH/site_deploy.py" "$MANIFEST" "${flags[@]}"

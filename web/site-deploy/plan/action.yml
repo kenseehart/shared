@@ -1,0 +1,51 @@
+name: Site deploy plan
+description: >-
+  First step of a site's Deploy workflow, right after actions/checkout (fetch-depth 0): decides
+  whether this run deploys stage or live, and for a release, preview or rollback checks out the
+  commit to deploy. Policy: kenseehart/shared claude-rules/site-deploy.md.
+
+inputs:
+  mode:
+    description: "workflow_dispatch input: release, preview, rollback or stage (empty on a push)"
+    default: ''
+  tag:
+    description: workflow_dispatch input; the deploy-* tag to roll back to
+    default: ''
+  github-token:
+    description: Reads the commits' stage statuses
+    default: ${{ github.token }}
+
+outputs:
+  target:
+    description: stage or live
+    value: ${{ steps.plan.outputs.target }}
+  preview:
+    description: "'true' for a preview (dry run)"
+    value: ${{ steps.plan.outputs.preview }}
+  release:
+    description: "'true' when this run tags the commit and deploys it live"
+    value: ${{ steps.plan.outputs.release }}
+  tag:
+    description: The tag a rollback deploys
+    value: ${{ steps.plan.outputs.tag }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      id: py
+      with:
+        python-version: '3.12'
+        update-environment: false
+    - name: Install PyYAML
+      shell: bash
+      run: '"${{ steps.py.outputs.python-path }}" -m pip install --quiet pyyaml==6.0.2'
+    - name: Plan
+      id: plan
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        TAG: ${{ inputs.tag }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PY: ${{ steps.py.outputs.python-path }}
+      run: '"$PY" -I "$GITHUB_ACTION_PATH/../site_deploy.py" plan'

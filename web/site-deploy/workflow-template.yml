@@ -1,0 +1,69 @@
+# A site's Deploy workflow: copy to .github/workflows/deploy.yml, replace SHARED_SHA with a commit of
+# kenseehart/shared, add the site's build steps where marked, and set paths to what the site is built
+# from. Policy: kenseehart/shared claude-rules/site-deploy.md.
+#   push to main          -> stage.<domain> (noindex), and marks the commit site-deploy/stage
+#   Run workflow: release -> tags main's newest stage-passed commit deploy-YYYYMMDD-HHMM, deploys it live
+#   Run workflow: preview -> what a release would change, changing nothing
+#   Run workflow: rollback, tag deploy-... -> that tag, live again
+#   push a deploy-* tag   -> that tag live (it must be a commit of main that passed stage)
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    tags: ['deploy-*']
+    paths:
+      - 'site/**'
+      - 'host.yaml'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: release (main's newest stage-passed commit, live), preview, rollback, or stage
+        type: choice
+        options: [release, preview, rollback, stage]
+        default: release
+      tag:
+        description: For rollback only, the deploy-* tag to put back live
+        required: false
+      allow_mass_delete:
+        description: Allow deleting more than a quarter of the server's files
+        type: boolean
+        default: false
+
+concurrency:
+  # One deploy at a time per site and target; a second waits, none is cancelled.
+  group: deploy-${{ (github.event_name == 'workflow_dispatch' && inputs.mode != 'stage' || startsWith(github.ref, 'refs/tags/')) && 'live' || 'stage' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write      # a release pushes its tag
+  statuses: write      # stage marks the commit site-deploy/stage
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: plan
+        uses: kenseehart/shared/web/site-deploy/plan@SHARED_SHA
+        with:
+          mode: ${{ inputs.mode }}
+          tag: ${{ inputs.tag }}
+
+      # ---- the site's build steps, if any, go here ----
+
+      - uses: kenseehart/shared/web/site-deploy@SHARED_SHA
+        with:
+          target: ${{ steps.plan.outputs.target }}
+          preview: ${{ steps.plan.outputs.preview }}
+          release: ${{ steps.plan.outputs.release }}
+          rollback-tag: ${{ steps.plan.outputs.tag }}
+          allow-mass-delete: ${{ inputs.allow_mass_delete && 'true' || 'false' }}
+          ssh-private-key: ${{ steps.plan.outputs.target == 'live' && secrets.SSH_PRIVATE_KEY || secrets.STAGE_SSH_PRIVATE_KEY }}
+          ssh-host: ${{ secrets.HOST_SSH_HOST }}
+          ssh-user: ${{ secrets.HOST_SSH_USER }}
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_PURGE_TOKEN }}

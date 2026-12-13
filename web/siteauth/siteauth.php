@@ -517,7 +517,20 @@ final class SiteAuth
 
     private static function passkeyCookie() { return self::$cfg['cookie_secure'] ? '__Host-siteauth-pk' : 'siteauth-pk'; }
 
-    private static function rpId() { return strtolower(self::$cfg['domain']); }
+    private static function rpId() { return self::siteHost(); }
+
+    /**
+     * The name this request came in on: the configured domain, or its stage copy stage.<domain>
+     * (kenseehart/shared web/site-deploy). Stage keeps its own state (its docroot's parent is
+     * ~/stage/<domain>), so its passkeys and its Google sign-in answer to stage.<domain>. Any other
+     * name is the configured domain.
+     */
+    public static function siteHost()
+    {
+        $domain = strtolower(self::$cfg['domain']);
+        $host = strtolower(preg_replace('/:\d+$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
+        return $host === 'stage.' . $domain ? $host : $domain;
+    }
 
     /** Reads, or with $change rewrites under a lock, the passkey store. */
     private static function passkeys(callable $change = null)

@@ -184,5 +184,18 @@ check($r === 'google-unverified', 'an unverified Google email is refused');
 list($r) = $googleSignIn(function ($q) use ($good) { return ['email' => 'stranger@gmail.com'] + $good($q); });
 check($r === 'google-noaccess' && SiteAuth::user() === null, 'a Google account with no role here is refused');
 
+// Stage (stage.<domain>, its own state): Google and passkeys answer to the stage name; any other
+// name is the configured domain.
+$_SERVER['HTTP_HOST'] = 'stage.example.org';
+check(SiteAuth::siteHost() === 'stage.example.org', 'on stage, the site host is stage.<domain>');
+list($r, $q) = $googleSignIn($good);
+check($q['redirect_uri'] === 'https://stage.example.org/auth/google.php', 'on stage, Google comes back to stage');
+$_SERVER['HTTP_HOST'] = 'evil.example.net';
+check(SiteAuth::siteHost() === 'example.org', 'another host name is the configured domain');
+$_SERVER['HTTP_HOST'] = 'stage.example.org:443';
+check(SiteAuth::siteHost() === 'stage.example.org', 'a port is ignored');
+unset($_SERVER['HTTP_HOST']);
+check(SiteAuth::siteHost() === 'example.org', 'no host: the configured domain');
+
 echo $failures ? "\n$failures FAILED\n" : "\nall passed\n";
 exit($failures ? 1 : 0);
