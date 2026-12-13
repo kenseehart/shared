@@ -21,6 +21,12 @@ Writer (a Python job):
 
 Shell jobs: ``python -m jobprogress emit --done 3 --total 8 --unit file``.
 
+Pause: the cyberpower queue asks running jobs to stop by creating the file named in ``$JOB_STOP_FILE``. A job
+checks between steps (``stop_requested()``), saves its work, and exits with ``EXIT_STOPPED`` (75); the queue
+then runs it again as the same job, so it must resume from what it saved. ``exit_if_stopped(progress)`` does
+the check, prints a last progress line saying so, and exits. Shell: ``[ -e "${JOB_STOP_FILE:-/nonexistent}" ]
+&& exit 75`` between steps.
+
 Reader: ``parse_line(line)``, ``LogFollower(path).poll()`` (follows a growing log), ``scan(path)`` (a whole
 log), ``latest(path)`` (the JOB_PROGRESS_FILE a writer keeps up to date).
 
@@ -44,11 +50,13 @@ from typing import Callable, TextIO
 
 __all__ = ["MARKS", "ENV_FILE", "ProgressFormatError", "Event", "now_iso", "validate", "format_line",
            "parse_line", "write_atomic", "latest", "update_file", "LogFollower", "scan", "Progress",
-           "setup_logging"]
-__version__ = "0.1.0"
+           "setup_logging", "ENV_STOP", "EXIT_STOPPED", "stop_requested", "exit_if_stopped"]
+__version__ = "0.2.0"
 
 MARKS = {"progress": "@progress", "checkpoint": "@checkpoint"}
 ENV_FILE = "JOB_PROGRESS_FILE"
+ENV_STOP = "JOB_STOP_FILE"   # the queue creates this file to ask a running job to save and stop
+EXIT_STOPPED = 75            # the exit code that tells the queue "stopped as asked, run me again later"
 _MARK_RE = re.compile(r"^@(progress|checkpoint)(?=\s|$)")
 _FIELDS = {
     "progress": ({"t", "done", "total", "unit"},
@@ -399,3 +407,20 @@ def setup_logging(name: str | None = None, *, level: int = logging.INFO,
     handler.setFormatter(_Formatter("%(asctime)s %(message)s"))
     logging.basicConfig(level=level, handlers=[handler], force=True)
     return logging.getLogger(name)
+
+
+def stop_requested(environ=None) -> bool:
+    """True when the queue has asked this job to stop (the file named by $JOB_STOP_FILE exists). Outside the
+    queue (no $JOB_STOP_FILE) it is always False."""
+    path = (os.environ if environ is None else environ).get(ENV_STOP)
+    return bool(path) and os.path.exists(path)
+
+
+def exit_if_stopped(progress: "Progress | None" = None, note: str = "paused: work saved, stopping to resume later",
+                    environ=None) -> None:
+    """Call between steps, after saving work: if a stop was asked for, print a last progress line with the note
+    (when given a Progress) and exit with EXIT_STOPPED."""
+    if stop_requested(environ):
+        if progress is not None:
+            progress.finish(note=note)
+        raise SystemExit(EXIT_STOPPED)

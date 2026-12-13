@@ -302,3 +302,24 @@ class CliTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StopTests(unittest.TestCase):
+    def test_stop_file(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "stop")
+            env = {jp.ENV_STOP: f}
+            self.assertFalse(jp.stop_requested(env))
+            self.assertFalse(jp.stop_requested({}))
+            jp.exit_if_stopped(environ=env)            # no file: returns
+            open(f, "w").close()
+            self.assertTrue(jp.stop_requested(env))
+            out = io.StringIO()
+            p = jp.Progress(10, "steps", stream=out, progress_file=None)
+            p.update(4)
+            with self.assertRaises(SystemExit) as cm:
+                jp.exit_if_stopped(p, environ=env)
+            self.assertEqual(cm.exception.code, jp.EXIT_STOPPED)
+            last = jp.parse_line(out.getvalue().strip().splitlines()[-1])
+            self.assertEqual((last.data["done"], last.data["note"][:6]), (4, "paused"))
