@@ -2,6 +2,9 @@
 // and a menu of what you can open. Add to any page with
 //   <script src="/auth/badge.js" defer></script>
 // It asks /auth/me.php (same site, the session cookie) and draws nothing else.
+// The menu also has a checkbox per privilege you hold: untick some and Apply to
+// use the site without them. The server enforces it (siteauth.php); this only asks.
+// While any is off, the pill shows how many.
 // It floats at the top right, unless the page gives it a place in its own
 // layout: an element with the attribute data-siteauth-badge, which it then
 // sits in as an ordinary item (for a toolbar, so it never covers a button).
@@ -27,10 +30,21 @@
     ".sa-inline .sa-pill{max-width:100%}" +
     ".sa-menu{position:absolute;right:0;z-index:2147483000;margin-top:6px;min-width:200px;padding:6px 0;border:1px solid rgba(0,0,0,.15);border-radius:10px;background:#fff;box-shadow:0 4px 16px rgba(0,0,0,.18)}" +
     ".sa-menu[hidden]{display:none}" +
+    ".sa-off{flex:none;padding:0 6px;border-radius:999px;background:#b45309;color:#fff;font-size:.85em}" +
+    ".sa-some-off .sa-dot{background:#b45309}" +
+    ".sa-menu{max-height:min(75vh,560px);overflow-y:auto}" +
+    ".sa-privs{width:min(300px,calc(100vw - 32px));box-sizing:border-box;padding:4px 14px 8px;border-bottom:1px solid #eceef2;margin-bottom:4px;color:#1d2433;font-size:14px;text-align:left}" +
+    ".sa-privs summary{padding:4px 0;cursor:pointer}" +
+    ".sa-privs p{margin:4px 0;color:#5b6475;font-size:12px}" +
+    ".sa-privs p.sa-err{color:#b42318}" +
+    ".sa-privs label{display:flex;gap:8px;align-items:flex-start;padding:6px 0;cursor:pointer}" +
+    ".sa-privs input{flex:none;width:18px;height:18px;margin:0}" +
+    ".sa-privs button{margin:6px 8px 2px 0;padding:6px 12px;border:1px solid rgba(0,0,0,.2);border-radius:6px;background:none;cursor:pointer}" +
+    ".sa-privs button:disabled{opacity:.45;cursor:default}" +
     ".sa-menu a,.sa-menu .sa-roles{display:block;padding:8px 14px}" +
     ".sa-menu a:hover,.sa-menu a:focus{background:#f0f2f6}" +
     ".sa-roles{color:#5b6475;font-size:12px;border-bottom:1px solid #eceef2;margin-bottom:4px}" +
-    "@media (prefers-color-scheme:dark){.sa-badge a,.sa-badge button{color:#e8ebf2}.sa-pill,.sa-menu{background:rgba(32,36,46,.95);border-color:rgba(255,255,255,.18)}.sa-menu a:hover,.sa-menu a:focus{background:#2c3240}.sa-roles{color:#a6adbb;border-color:#353b48}}" +
+    "@media (prefers-color-scheme:dark){.sa-badge a,.sa-badge button{color:#e8ebf2}.sa-pill,.sa-menu{background:rgba(32,36,46,.95);border-color:rgba(255,255,255,.18)}.sa-menu a:hover,.sa-menu a:focus{background:#2c3240}.sa-roles,.sa-privs p{color:#a6adbb}.sa-roles,.sa-privs{border-color:#353b48}.sa-privs{color:#e8ebf2}.sa-privs p.sa-err{color:#ff9c8f}.sa-privs button{border-color:rgba(255,255,255,.3)}}" +
     "@media print{.sa-badge{display:none}}";
 
   function el(tag, attrs, text) {
@@ -42,6 +56,79 @@
 
   function here() {
     return location.pathname + location.search;
+  }
+
+  function ask(url, init) {
+    return fetch(url, Object.assign({ credentials: "same-origin", cache: "no-store" }, init)).then(function (r) {
+      return r.json().then(function (j) {
+        if (!r.ok || !j || j.error) throw new Error((j && j.error) || "You are signed out. Reload the page to sign in again.");
+        return j;
+      });
+    });
+  }
+
+  // The checkboxes. The list is asked for when the section first opens (?held=1), and the token a
+  // change needs just before it is sent, so a page left open for hours still works.
+  function privileges(user) {
+    var box = el("details", { class: "sa-privs" });
+    var body = el("div");
+    box.appendChild(el("summary", {}, "Your privileges" + (user.off.length ? " (" + user.off.length + " off)" : "")));
+    box.appendChild(body);
+    box.addEventListener("click", function (ev) { ev.stopPropagation(); });   // the page's click closes the menu
+    // nor do the page's own keys (Space plays in the hymn viewer) act while a checkbox has the focus
+    box.addEventListener("keydown", function (ev) { if (ev.key !== "Escape") ev.stopPropagation(); });
+
+    function fail(e) {
+      var err = body.querySelector(".sa-err") || body.appendChild(el("p", { class: "sa-err", role: "alert" }));
+      err.textContent = "Not changed: " + e.message;
+    }
+    function save(off) {
+      return ask("/auth/me.php?held=1").then(function (me) {
+        return ask("/auth/me.php", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-SiteAuth-CSRF": me.csrf },
+          body: JSON.stringify({ off: off }),
+        });
+      }).then(function () { location.reload(); });
+    }
+    function list(me) {
+      body.textContent = "";
+      body.appendChild(el("p", {}, "Untick one to use the site without it. It changes only what you can do, in this browser, until you tick it again or sign out."));
+      var boxes = me.held.map(function (p) {
+        var label = el("label");
+        var input = el("input", { type: "checkbox", value: p.key });
+        input.checked = input.defaultChecked = p.on;
+        input.addEventListener("change", changed);
+        label.appendChild(input);
+        label.appendChild(el("span", {}, p.description));
+        body.appendChild(label);
+        return input;
+      });
+      var apply = el("button", { type: "button" }, "Apply");
+      var all = el("button", { type: "button" }, "Turn all on");
+      function changed() {
+        apply.disabled = !boxes.some(function (b) { return b.checked !== b.defaultChecked; });
+      }
+      function run(off) {
+        apply.disabled = all.disabled = true;
+        save(off).catch(function (e) {
+          fail(e);
+          all.disabled = false;
+          changed();
+        });
+      }
+      apply.addEventListener("click", function () {
+        run(boxes.filter(function (b) { return !b.checked; }).map(function (b) { return b.value; }));
+      });
+      all.addEventListener("click", function () { run([]); });
+      body.appendChild(apply);
+      if (me.off.length) body.appendChild(all);
+      changed();
+    }
+    box.addEventListener("toggle", function () {
+      if (box.open && !body.firstChild) ask("/auth/me.php?held=1").then(list, fail);
+    });
+    return box;
   }
 
   function draw(user) {
@@ -60,24 +147,26 @@
     }
 
     var roles = user.roles.length ? user.roles.join(", ") : "none";
+    var off = user.off.length;
     var pill = el("button", {
-      class: "sa-pill",
+      class: off ? "sa-pill sa-some-off" : "sa-pill",
       type: "button",
-      title: "Signed in as " + user.email + "\nRoles: " + roles,
-      "aria-haspopup": "true",
+      title: "Signed in as " + user.email + "\nRoles: " + roles + (off ? "\nPrivileges you switched off: " + off : ""),
       "aria-expanded": "false",
     });
     pill.appendChild(el("i", { class: "sa-dot", "aria-hidden": "true" }));
+    if (off) pill.appendChild(el("b", { class: "sa-off" }, off + " off"));
     pill.appendChild(el("span", {}, user.email));
 
-    var menu = el("div", { class: "sa-menu", role: "menu", hidden: "" });
+    var menu = el("div", { class: "sa-menu", hidden: "" });
     menu.appendChild(el("div", { class: "sa-roles" }, "Roles: " + roles));
     MENU.forEach(function (item) {
       if ((!item.host || location.hostname === item.host) && (item.privilege === null || user.privileges.indexOf(item.privilege) !== -1) && location.pathname.indexOf(item.href) !== 0) {
-        menu.appendChild(el("a", { href: item.href, role: "menuitem" }, item.label));
+        menu.appendChild(el("a", { href: item.href }, item.label));
       }
     });
-    menu.appendChild(el("a", { href: "/auth/logout.php", role: "menuitem" }, "Sign out"));
+    if (user.privileges.length || off) menu.appendChild(privileges(user));
+    menu.appendChild(el("a", { href: "/auth/logout.php" }, "Sign out"));
 
     function open(on) {
       menu.hidden = !on;

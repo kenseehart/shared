@@ -51,6 +51,16 @@ is one PHP file with no dependencies (PHP 7.4+).
   `~/.siteauth/<domain>/secret`, outside the web root, and never leaves the
   server. Roles are read from the config on every request, so removing
   someone takes effect at once.
+- **Switching your own privileges off and on** (Ken, 2026-12-22: "checkboxes for
+  all privileges available to enable or disable"). Everyone signed in gets a
+  checkbox per privilege they hold (a sysadmin: every one in `roles.json`), in
+  the badge's menu and on `/auth/`, to use the site as people without it do.
+  `user()['privileges']`, `can()`, `requirePrivilege()` and `/auth/me.php` all
+  answer with what the roles give minus what is switched off, so it can only
+  take away. The choice is in the signed session: this browser only, it ends
+  with the sign-in, and changing it needs the CSRF token. `user()['off']` lists
+  what is off. A page must decide by `privileges`, never by `roles`: a role
+  stays listed while its privileges are off.
 - **CSRF**: the forms carry a double-submit token. Redirects after sign-in
   only go to a path on the same site.
 - **Protected files** are kept outside the web root and sent by
@@ -66,7 +76,7 @@ site/auth/badge.js                        copied here by the site's deploy
 site/auth/config.php                      site name, domain, users => roles
 site/auth/boot.php                        define('SITEAUTH',1); require lib; SiteAuth::boot(config)
 site/auth/index.php                       SiteAuth::handleLogin()    -> /auth/
-site/auth/logout.php, me.php              handleLogout(), handleMe() (JSON)
+site/auth/logout.php, me.php              handleLogout(), handleMe() (JSON: who, privileges, off; ?held=1 adds the checkboxes; POST changes them)
 site/auth/passkey.php, google.php         handlePasskey() (JSON), handleGoogle()
 site/auth/.htaccess, lib/.htaccess        deny boot.php, config.php, lib/
 ```
@@ -81,7 +91,8 @@ files in.
 `<script src="/auth/badge.js" defer></script>` on a page shows who is signed
 in at the top right; hovering shows their roles, and a click opens a menu with
 what they can open (Hinários for `music`, the Webdev agent for
-`site.publish`) and Sign out. Signed out, it shows a Sign in link. It reads
+`site.publish`), "Your privileges" (the checkboxes) and Sign out. While some
+are switched off, the pill says how many ("2 off"). Signed out, it shows a Sign in link. It reads
 `/auth/me.php` and nothing else.
 
 A page with a toolbar can give the badge a place in it, so it never floats over
@@ -95,6 +106,8 @@ never printed.
 
 ```bash
 php web/siteauth/tests/siteauth_test.php
+php web/siteauth/tests/privileges_test.php      # also over HTTP, on php -S
+php web/siteauth/tests/passkey_google_test.php
 ```
 
 ## Not in this version

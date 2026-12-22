@@ -16,6 +16,12 @@
  * outside the web root; roles are looked up on every request, so removing
  * someone from the config takes effect at once.
  *
+ * A signed-in person can switch off privileges they hold, to see the site as
+ * others do, and back on again. The choice is part of the signed session, so
+ * it is this browser's, and signing in again starts with everything on. What
+ * counts everywhere (user(), can(), me.php) is what the roles give minus what
+ * is switched off: it can only take away.
+ *
  * Roles and privileges come from roles.json (the shared role model).
  * PHP 7.4 or later, no extensions beyond the standard build.
  */
@@ -220,17 +226,63 @@ final class SiteAuth
         return array_keys($privs);
     }
 
-    /** ['email', 'roles', 'privileges'] or null. */
+    /**
+     * ['email', 'roles', 'privileges', 'off'] or null. privileges: what this person may do now, so
+     * without the ones they switched off. off: those, of the ones their roles give them. Decide by
+     * privileges (or can()), never by roles: a role stays listed while its privileges are off.
+     */
     public static function user()
     {
         if (self::$user !== false) return self::$user;
         self::$user = null;
-        $email = self::verifySession(self::cookie(self::sessionCookie()));
-        if ($email !== null && isset(self::$cfg['people'][$email])) {
-            $roles = self::$cfg['people'][$email];
-            self::$user = ['email' => $email, 'roles' => $roles, 'privileges' => self::privilegesOf($roles)];
+        $s = self::session();
+        if ($s !== null) {
+            $roles = self::$cfg['people'][$s['e']];
+            $held = self::privilegesOf($roles);
+            self::$user = ['email' => $s['e'], 'roles' => $roles,
+                           'privileges' => array_values(array_diff($held, $s['off'])),
+                           'off' => array_values(array_intersect($held, $s['off']))];
         }
         return self::$user;
+    }
+
+    /** The signed-in person's verified session, or null (nobody, or no longer in the config). */
+    private static function session()
+    {
+        $s = self::verifySession(self::cookie(self::sessionCookie()));
+        return $s !== null && isset(self::$cfg['people'][$s['e']]) ? $s : null;
+    }
+
+    // ------------------------------------------------------------------
+    // Switching one's own privileges off and on
+
+    /** Every privilege the signed-in person's roles give: [['key', 'description', 'on'], ...]. */
+    public static function heldPrivileges()
+    {
+        $u = self::user();
+        if ($u === null) return [];
+        $out = [];
+        foreach (self::$model['privileges'] as $key => $description) {
+            $on = in_array($key, $u['privileges'], true);
+            if ($on || in_array($key, $u['off'], true)) $out[] = ['key' => $key, 'description' => $description, 'on' => $on];
+        }
+        return $out;
+    }
+
+    /**
+     * Switches off exactly $off, of the privileges the signed-in person holds; every other one they
+     * hold is on. Naming one they don't hold is refused. The session keeps its expiry.
+     */
+    public static function setPrivilegesOff(array $off)
+    {
+        $s = self::session();
+        if ($s === null) throw new SiteAuthError('Sign in first.');
+        $held = self::privilegesOf(self::$cfg['people'][$s['e']]);
+        foreach ($off as $p) {
+            if (!is_string($p) || !in_array($p, $held, true)) throw new SiteAuthError("That is not a privilege you hold.");
+        }
+        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], $off, $s['exp']), $s['exp'] - self::now());
+        self::$user = false;
     }
 
     public static function can($privilege)
@@ -254,6 +306,14 @@ final class SiteAuth
         }
         http_response_code(403);
         $u = self::user();
+        if (in_array($privilege, $u['off'], true)) {
+            $next = self::safeNext(isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/');
+            self::page('Switched off', '<p>You switched off the privilege this page needs: <b>'
+                . self::h(self::$model['privileges'][$privilege]) . '</b>.</p><p><a href="' . self::h(self::$cfg['auth_path'])
+                . '/?next=' . self::h(rawurlencode($next)) . '#privileges">Your privileges</a></p><p><a href="'
+                . self::h(self::$cfg['auth_path']) . '/logout.php">Sign out</a></p>');
+            exit;
+        }
         self::page('Not available', '<p>You are signed in as <b>' . self::h($u['email']) . '</b>, but this page needs the <b>'
             . self::h($privilege) . '</b> privilege. Ask a sysadmin to add it.</p>'
             . '<p><a href="' . self::h(self::$cfg['auth_path']) . '/logout.php">Sign out</a></p>');
@@ -266,13 +326,17 @@ final class SiteAuth
     private static function b64($s) { return rtrim(strtr(base64_encode($s), '+/', '-_'), '='); }
     private static function unb64($s) { return base64_decode(strtr($s, '-_', '+/'), true); }
 
-    public static function makeSession($email)
+    /** $off: the privileges this session has switched off. $exp: when it ends (default: session_days from now). */
+    public static function makeSession($email, array $off = [], $exp = null)
     {
         $now = self::now();
-        $payload = self::b64(json_encode(['e' => $email, 'iat' => $now, 'exp' => $now + 86400 * self::$cfg['session_days']]));
+        $data = ['e' => $email, 'iat' => $now, 'exp' => $exp !== null ? $exp : $now + 86400 * self::$cfg['session_days']];
+        if ($off) $data['off'] = array_values(array_unique($off));
+        $payload = self::b64(json_encode($data));
         return $payload . '.' . self::b64(hash_hmac('sha256', 'session|' . $payload, self::$secret, true));
     }
 
+    /** ['e' => email, 'exp', 'off' => [privileges switched off]], or null if it isn't ours or is over. */
     private static function verifySession($token)
     {
         if (!$token || substr_count($token, '.') !== 1) return null;
@@ -281,7 +345,10 @@ final class SiteAuth
         if (!hash_equals($want, $sig)) return null;
         $data = json_decode((string)self::unb64($payload), true);
         if (!is_array($data) || !isset($data['e'], $data['exp']) || $data['exp'] < self::now()) return null;
-        return self::normalEmail($data['e']);
+        $email = self::normalEmail($data['e']);
+        $off = isset($data['off']) ? $data['off'] : [];         // sessions from before 2026-12-22 have none
+        if ($email === null || !is_array($off)) return null;
+        return ['e' => $email, 'exp' => $data['exp'], 'off' => $off];
     }
 
     private static function setCookie($name, $value, $maxAge)
@@ -290,6 +357,7 @@ final class SiteAuth
             self::$cfg['cookies'][$name] = $value;
             return;
         }
+        $_COOKIE[$name] = $value;                       // the rest of this request sees it too
         setcookie($name, $value, [
             'expires' => $maxAge > 0 ? self::now() + $maxAge : 1,
             'path' => '/',
@@ -436,6 +504,17 @@ final class SiteAuth
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!self::csrfOk()) {
                 $msg = 'That form expired. Please try again.';
+            } elseif (isset($_POST['privileges'])) {        // the checkboxes: on[] names the ticked ones
+                $on = isset($_POST['on']) ? (array)$_POST['on'] : [];
+                $off = [];
+                foreach (self::heldPrivileges() as $p) if (!in_array($p['key'], $on, true)) $off[] = $p['key'];
+                try {
+                    self::setPrivilegesOff($off);
+                    header('Location: ' . $next, true, 303);
+                    exit;
+                } catch (SiteAuthError $e) {
+                    $msg = $e->getMessage();
+                }
             } elseif (isset($_POST['code'])) {
                 $email = (string)$_POST['email'];
                 if (self::verifyCode($email, $_POST['code'])) {
@@ -473,7 +552,7 @@ final class SiteAuth
                 . (self::googleReady() ? '<a class="google" href="google.php?next=' . self::h(rawurlencode($next)) . '">Sign in with Google</a>' : '')
                 . '</div><p class="or">or get a code by email</p>';
         }
-        $keys = $u ? self::passkeySection($u['email']) : '';
+        $keys = $u ? self::privilegeSection($hidden) . self::passkeySection($u['email']) : '';
         if ($step === 'email') {
             $form = $other . '<form method="post">' . $hidden
                 . '<label>Email<input type="email" name="email" autocomplete="email" required autofocus value="' . self::h($email) . '"></label>'
@@ -497,11 +576,50 @@ final class SiteAuth
         exit;
     }
 
+    /**
+     * auth/me.php. GET: who is signed in, or null; with ?held=1 also held (every privilege they hold,
+     * on or off) and the csrf token a change needs. POST {"off": [privileges]} with that token in
+     * X-SiteAuth-CSRF: switches off exactly those, and answers as ?held=1 does.
+     */
     public static function handleMe()
     {
         self::noStore();
         header('Content-Type: application/json');
-        echo json_encode(self::user());
+        try {
+            $post = $_SERVER['REQUEST_METHOD'] === 'POST';
+            if ($post) {
+                $body = json_decode((string)file_get_contents('php://input'), true);
+                if (!is_array($body) || !isset($body['off']) || !is_array($body['off'])) throw new SiteAuthError('Bad request.');
+                self::csrfHeaderCheck();
+                self::setPrivilegesOff($body['off']);
+            }
+            $u = self::user();
+            if ($u !== null && ($post || isset($_GET['held']))) $u += ['held' => self::heldPrivileges(), 'csrf' => self::csrfToken()];
+            echo json_encode($u);
+        } catch (SiteAuthError $e) {
+            http_response_code(400);
+            echo json_encode(['error' => $e->getMessage()]);
+        }
+    }
+
+    private static function csrfHeaderCheck()
+    {
+        $t = self::cookie(self::csrfCookie());
+        $hdr = isset($_SERVER['HTTP_X_SITEAUTH_CSRF']) ? (string)$_SERVER['HTTP_X_SITEAUTH_CSRF'] : '';
+        if (!$t || !hash_equals($t, $hdr)) throw new SiteAuthError('This page expired. Please reload it.');
+    }
+
+    /** The checkboxes on /auth/: they work without the badge or JavaScript. */
+    private static function privilegeSection($hidden)
+    {
+        $rows = '';
+        foreach (self::heldPrivileges() as $p) {
+            $rows .= '<label class="check"><input type="checkbox" name="on[]" value="' . self::h($p['key']) . '"' . ($p['on'] ? ' checked' : '') . '> '
+                . self::h($p['description']) . '</label>';
+        }
+        return '<h2 id="privileges">Your privileges</h2><p class="muted">Untick one to use the site without it, as people who don\'t have it do. '
+            . 'It changes only what you can do, in this browser, until you tick it again or sign out.</p>'
+            . '<form method="post">' . $hidden . '<input type="hidden" name="privileges" value="1">' . $rows . '<button>Save</button></form>';
     }
 
     // ------------------------------------------------------------------
@@ -688,9 +806,7 @@ final class SiteAuth
             if ($_SERVER['REQUEST_METHOD'] !== 'POST') throw new SiteAuthError('POST only');
             $body = json_decode((string)file_get_contents('php://input'), true);
             if (!is_array($body)) throw new SiteAuthError('Bad request.');
-            $t = self::cookie(self::csrfCookie());
-            $hdr = isset($_SERVER['HTTP_X_SITEAUTH_CSRF']) ? (string)$_SERVER['HTTP_X_SITEAUTH_CSRF'] : '';
-            if (!$t || !hash_equals($t, $hdr)) throw new SiteAuthError('This page expired. Please reload it.');
+            self::csrfHeaderCheck();
             echo json_encode(self::passkeyOp($body));
         } catch (SiteAuthError $e) {
             http_response_code(400);
@@ -1058,6 +1174,7 @@ JS;
             . 'main{max-width:26rem;margin:12vh auto;padding:0 16px}h1{font-weight:normal;margin:0 0 .2rem}'
             . '.site{color:var(--muted);margin:0 0 1.5rem}label{display:block;margin:1rem 0}'
             . 'input{display:block;width:100%;box-sizing:border-box;margin-top:.3rem;padding:.6rem;font:inherit;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit}'
+            . 'label.check{display:flex;gap:.6rem;align-items:baseline;margin:.5rem 0}label.check input{display:inline-block;width:auto;flex:none;margin:0}'
             . 'button{font:inherit;padding:.55rem 1.1rem;border-radius:6px;border:0;background:var(--accent);color:var(--bg);cursor:pointer;margin:.3rem 0}'
             . 'button.quiet{background:transparent;color:var(--accent);padding-left:0}a{color:var(--accent)}.msg,.who,.muted{color:var(--muted)}'
             . 'h2{font-weight:normal;font-size:1.2rem;margin:1.8rem 0 .3rem}.keys{padding-left:1.1rem}.keys li{margin:.4rem 0}'
