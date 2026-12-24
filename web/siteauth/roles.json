@@ -3,6 +3,7 @@
   "privileges": {
     "music": "Listen to the hinarios and browse their lyrics and chords",
     "emorph": "Use the eMorph beta app (agi.green/emorph)",
+    "member": "Use member features that cost money to run, such as agent calls (Open Overlord party looks)",
     "site.chat": "Ask the site's Claude agent for changes, which it makes as a draft",
     "site.preview": "See the agent's draft before it goes live",
     "site.publish": "Publish, discard or undo the agent's drafts",
@@ -11,6 +12,7 @@
   "roles": {
     "music": ["music"],
     "emorph": ["emorph"],
+    "member": ["member"],
     "editor": ["site.chat", "site.preview"],
     "webdev": ["site.chat", "site.preview", "site.publish"],
     "sysadmin": ["*"]

@@ -12,6 +12,7 @@ A role is a set of privileges, and a person can hold several roles.
 |---|---|---|
 | `music` (alias "music user") | `music` | listen to the hinarios (centerfortheholylight.org/hinarios) |
 | `emorph` (alias "emorph beta") | `emorph` | use the eMorph beta app (agi.green/emorph/app) |
+| `member` | `member` | member features that cost money to run, such as agent calls (agi.green Open Overlord party looks) |
 | `editor` | `site.chat`, `site.preview` | ask the site's Claude agent for changes; see the draft |
 | `webdev` (alias `webmaster`) | + `site.publish` | the Claude agent, including publish, discard and undo |
 | `sysadmin` (alias `admin`) | everything | every privilege on every site |

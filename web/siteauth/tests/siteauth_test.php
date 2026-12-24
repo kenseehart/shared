@@ -84,11 +84,12 @@ check($sent < 8, 'at most five codes an hour');
 // sysadmin holds every privilege.
 $c = $config; $c['cookies'] = ['__Host-siteauth' => SiteAuth::makeSession('ken@example.org')];
 SiteAuth::boot($c);
-$all = ['music', 'emorph', 'site.chat', 'site.preview', 'site.publish', 'users.manage'];
+$all = ['music', 'emorph', 'member', 'site.chat', 'site.preview', 'site.publish', 'users.manage'];
 check(array_reduce($all, function ($ok, $p) { return $ok && SiteAuth::can($p); }, true), 'sysadmin can do everything');
 $c['cookies'] = ['__Host-siteauth' => SiteAuth::makeSession('dev@example.org')];
 SiteAuth::boot($c);
 check(SiteAuth::can('site.publish') && SiteAuth::can('music') && !SiteAuth::can('users.manage'), 'webdev + music');
+check(!SiteAuth::can('member'), 'member is only for those given it');
 
 // Config errors fail loudly.
 $bad = $config; $bad['users'] = ['x@example.org' => 'pope'];
