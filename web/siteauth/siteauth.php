@@ -22,7 +22,10 @@
  * counts everywhere (user(), can(), me.php) is what the roles give minus what
  * is switched off: it can only take away.
  *
- * Roles and privileges come from roles.json (the shared role model).
+ * Roles and privileges come from roles.json (the shared role model). Its
+ * "sites" says which privileges each website uses. That decides what a site
+ * lists and which roles it may give, never what a role grants. Anything it
+ * leaves out is an error, not a guess.
  * PHP 7.4 or later, no extensions beyond the standard build.
  */
 
@@ -96,6 +99,9 @@ final class SiteAuth
         ];
         self::$cfg = $config;
         self::$model = self::loadModel($config['roles_file']);
+        if (!isset(self::$model['sites'][$domain])) {
+            throw new SiteAuthError("{$config['roles_file']} does not say which privileges $domain uses (sites)");
+        }
         self::$cfg['people'] = self::people($config['users'], $config['sysadmins']);
         self::$secret = self::loadSecret($config['state_dir']);
         if (self::$cfg['google'] === null) {
@@ -126,7 +132,7 @@ final class SiteAuth
         if (!is_array($m) || !isset($m['roles'], $m['privileges'])) {
             throw new SiteAuthError("$file is not a role model");
         }
-        $m += ['aliases' => []];
+        $m += ['aliases' => [], 'sites' => []];
         foreach ($m['roles'] as $role => $privs) {
             foreach ($privs as $p) {
                 if ($p !== '*' && !isset($m['privileges'][$p])) {
@@ -134,6 +140,15 @@ final class SiteAuth
                 }
             }
         }
+        $used = [];
+        foreach ($m['sites'] as $site => $privs) {
+            foreach ($privs as $p) {
+                if (!isset($m['privileges'][$p])) throw new SiteAuthError("site $site names the unknown privilege $p");
+                $used[$p] = true;
+            }
+        }
+        $lost = array_diff_key($m['privileges'], $used);
+        if ($lost) throw new SiteAuthError("$file puts these privileges on no site: " . implode(', ', array_keys($lost)));
         return $m;
     }
 
@@ -147,6 +162,25 @@ final class SiteAuth
         return $r;
     }
 
+    /** The privileges this website uses (roles.json, sites), in the model's order. */
+    public static function sitePrivileges()
+    {
+        return array_values(array_intersect(array_keys(self::$model['privileges']), self::$model['sites'][strtolower(self::$cfg['domain'])]));
+    }
+
+    /** A role this site may give: known, and every privilege it carries is one the site uses. */
+    private static function siteRole($role)
+    {
+        $r = self::canonicalRole($role);
+        $privs = self::$model['roles'][$r];
+        $not = array_diff($privs, self::sitePrivileges(), ['*']);
+        if ($not) {
+            throw new SiteAuthError("role \"$role\" is not one of " . self::$cfg['domain'] . "'s: roles.json does not put "
+                . implode(', ', $not) . ' on this site');
+        }
+        return $r;
+    }
+
     /** email => [roles], sysadmins merged in. */
     private static function people(array $users, array $sysadmins)
     {
@@ -154,7 +188,7 @@ final class SiteAuth
         foreach ($users as $email => $roles) {
             $e = self::normalEmail($email);
             if ($e === null) throw new SiteAuthError("not an email address: $email");
-            foreach ((array)$roles as $r) $out[$e][] = self::canonicalRole($r);
+            foreach ((array)$roles as $r) $out[$e][] = self::siteRole($r);
         }
         foreach ($sysadmins as $email) {
             $e = self::normalEmail($email);
@@ -256,13 +290,14 @@ final class SiteAuth
     // ------------------------------------------------------------------
     // Switching one's own privileges off and on
 
-    /** Every privilege the signed-in person's roles give: [['key', 'description', 'on'], ...]. */
+    /** This site's privileges that the signed-in person's roles give: [['key', 'description', 'on'], ...]. */
     public static function heldPrivileges()
     {
         $u = self::user();
         if ($u === null) return [];
         $out = [];
-        foreach (self::$model['privileges'] as $key => $description) {
+        foreach (self::sitePrivileges() as $key) {
+            $description = self::$model['privileges'][$key];
             $on = in_array($key, $u['privileges'], true);
             if ($on || in_array($key, $u['off'], true)) $out[] = ['key' => $key, 'description' => $description, 'on' => $on];
         }
@@ -270,8 +305,9 @@ final class SiteAuth
     }
 
     /**
-     * Switches off exactly $off, of the privileges the signed-in person holds; every other one they
-     * hold is on. Naming one they don't hold is refused. The session keeps its expiry.
+     * Switches off exactly $off, of this site's privileges that the signed-in person holds; every other
+     * one of those is on. One they hold that this site doesn't list stays as it was, unless $off names it.
+     * Naming one they don't hold is refused. The session keeps its expiry.
      */
     public static function setPrivilegesOff(array $off)
     {
@@ -281,7 +317,8 @@ final class SiteAuth
         foreach ($off as $p) {
             if (!is_string($p) || !in_array($p, $held, true)) throw new SiteAuthError("That is not a privilege you hold.");
         }
-        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], $off, $s['exp']), $s['exp'] - self::now());
+        $unlisted = array_diff(array_intersect($held, $s['off']), self::sitePrivileges());
+        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], array_merge($off, $unlisted), $s['exp']), $s['exp'] - self::now());
         self::$user = false;
     }
 
@@ -289,6 +326,9 @@ final class SiteAuth
     {
         if (!isset(self::$model['privileges'][$privilege])) {
             throw new SiteAuthError("unknown privilege $privilege");
+        }
+        if (!in_array($privilege, self::sitePrivileges(), true)) {     // the page works by it, the list wouldn't show it
+            throw new SiteAuthError("roles.json does not put the privilege $privilege on " . self::$cfg['domain']);
         }
         $u = self::user();
         return $u !== null && in_array($privilege, $u['privileges'], true);
@@ -504,10 +544,16 @@ final class SiteAuth
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!self::csrfOk()) {
                 $msg = 'That form expired. Please try again.';
-            } elseif (isset($_POST['privileges'])) {        // the checkboxes: on[] names the ticked ones
+            } elseif (isset($_POST['privileges']) && empty($_POST['shown'])) {     // a page from before shown[]
+                $msg = 'That form expired. Please try again.';
+            } elseif (isset($_POST['privileges'])) {        // the checkboxes: shown[] names them all, on[] the ticked ones
+                // One this page didn't show (added since it was opened) stays as it was: nobody unticked it.
                 $on = isset($_POST['on']) ? (array)$_POST['on'] : [];
+                $shown = isset($_POST['shown']) ? (array)$_POST['shown'] : [];
                 $off = [];
-                foreach (self::heldPrivileges() as $p) if (!in_array($p['key'], $on, true)) $off[] = $p['key'];
+                foreach (self::heldPrivileges() as $p) {
+                    if (in_array($p['key'], $shown, true) ? !in_array($p['key'], $on, true) : !$p['on']) $off[] = $p['key'];
+                }
                 try {
                     self::setPrivilegesOff($off);
                     header('Location: ' . $next, true, 303);
@@ -534,7 +580,7 @@ final class SiteAuth
         }
 
         $u = self::user();
-        $who = $u ? '<p class="who">Signed in as <b>' . self::h($u['email']) . '</b> (' . self::h(implode(', ', $u['roles']))
+        $who = $u ? '<p class="who">Signed in as <b>' . self::h($u['email']) . '</b> (' . self::h(implode(', ', $u['roles']) . ' on ' . self::$cfg['domain'])
             . '). <a href="logout.php">Sign out</a></p>' : '';
         if (isset($_GET['error']) && $msg === '') {
             $errors = [
@@ -577,8 +623,8 @@ final class SiteAuth
     }
 
     /**
-     * auth/me.php. GET: who is signed in, or null; with ?held=1 also held (every privilege they hold,
-     * on or off) and the csrf token a change needs. POST {"off": [privileges]} with that token in
+     * auth/me.php. GET: who is signed in, or null, with site (this website) and here (the privileges it
+     * uses, whoever holds them); with ?held=1 also held (this site's privileges they hold, on or off) and the csrf token a change needs. POST {"off": [privileges]} with that token in
      * X-SiteAuth-CSRF: switches off exactly those, and answers as ?held=1 does.
      */
     public static function handleMe()
@@ -594,6 +640,7 @@ final class SiteAuth
                 self::setPrivilegesOff($body['off']);
             }
             $u = self::user();
+            if ($u !== null) $u += ['site' => self::$cfg['domain'], 'here' => self::sitePrivileges()];
             if ($u !== null && ($post || isset($_GET['held']))) $u += ['held' => self::heldPrivileges(), 'csrf' => self::csrfToken()];
             echo json_encode($u);
         } catch (SiteAuthError $e) {
@@ -614,10 +661,11 @@ final class SiteAuth
     {
         $rows = '';
         foreach (self::heldPrivileges() as $p) {
-            $rows .= '<label class="check"><input type="checkbox" name="on[]" value="' . self::h($p['key']) . '"' . ($p['on'] ? ' checked' : '') . '> '
+            $rows .= '<input type="hidden" name="shown[]" value="' . self::h($p['key']) . '"><label class="check"><input type="checkbox" name="on[]" value="' . self::h($p['key']) . '"' . ($p['on'] ? ' checked' : '') . '> '
                 . self::h($p['description']) . '</label>';
         }
-        return '<h2 id="privileges">Your privileges</h2><p class="muted">Untick one to use the site without it, as people who don\'t have it do. '
+        if ($rows === '') return '';
+        return '<h2 id="privileges">Your privileges on ' . self::h(self::$cfg['domain']) . '</h2><p class="muted">Untick one to use the site without it, as people who don\'t have it do. '
             . 'It changes only what you can do, in this browser, until you tick it again or sign out.</p>'
             . '<form method="post">' . $hidden . '<input type="hidden" name="privileges" value="1">' . $rows . '<button>Save</button></form>';
     }

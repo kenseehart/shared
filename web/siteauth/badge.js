@@ -2,7 +2,8 @@
 // and a menu of what you can open. Add to any page with
 //   <script src="/auth/badge.js" defer></script>
 // It asks /auth/me.php (same site, the session cookie) and draws nothing else.
-// The menu also has a checkbox per privilege you hold: untick some and Apply to
+// It shows only what belongs to this website: me.php's "here" (roles.json, sites).
+// The menu also has a checkbox per privilege you hold here: untick some and Apply to
 // use the site without them. The server enforces it (siteauth.php); this only asks.
 // While any is off, the pill shows how many.
 // It floats at the top right, unless the page gives it a place in its own
@@ -15,7 +16,7 @@
 
   var MENU = [
     { privilege: "music", label: "Hinários", href: "/hinarios/" },
-    { privilege: "emorph", label: "eMorph", href: "/emorph/app/", host: "agi.green" },
+    { privilege: "emorph", label: "eMorph", href: "/emorph/app/" },
     { privilege: "site.publish", label: "Webdev agent", href: "/webdev/" },
     { privilege: null, label: "Passkeys", href: "/auth/" },
   ];
@@ -75,7 +76,7 @@
   function privileges(user) {
     var box = el("details", { class: "sa-privs" });
     var body = el("div");
-    box.appendChild(el("summary", {}, "Your privileges" + (user.off.length ? " (" + user.off.length + " off)" : "")));
+    box.appendChild(el("summary", {}, "Your privileges on " + user.site + (user.offHere ? " (" + user.offHere + " off)" : "")));
     box.appendChild(body);
     box.addEventListener("click", function (ev) { ev.stopPropagation(); });   // the page's click closes the menu
     // nor do the page's own keys (Space plays in the hymn viewer) act while a checkbox has the focus
@@ -126,7 +127,7 @@
       all.addEventListener("click", function () { run([]); });
       var bar = body.appendChild(el("div", { class: "sa-bar" }));
       bar.appendChild(apply);
-      if (me.off.length) bar.appendChild(all);
+      if (me.held.some(function (p) { return !p.on; })) bar.appendChild(all);
       changed();
     }
     box.addEventListener("toggle", function () {
@@ -152,11 +153,12 @@
     }
 
     var roles = user.roles.length ? user.roles.join(", ") : "none";
-    var off = user.off.length;
+    function onSite(p) { return user.here.indexOf(p) !== -1; }
+    var off = user.offHere = user.off.filter(onSite).length;
     var pill = el("button", {
       class: off ? "sa-pill sa-some-off" : "sa-pill",
       type: "button",
-      title: "Signed in as " + user.email + "\nRoles: " + roles + (off ? "\nPrivileges you switched off: " + off : ""),
+      title: "Signed in as " + user.email + "\nRoles on " + user.site + ": " + roles + (off ? "\nPrivileges you switched off: " + off : ""),
       "aria-expanded": "false",
     });
     pill.appendChild(el("i", { class: "sa-dot", "aria-hidden": "true" }));
@@ -164,13 +166,13 @@
     pill.appendChild(el("span", {}, user.email));
 
     var menu = el("div", { class: "sa-menu", hidden: "" });
-    menu.appendChild(el("div", { class: "sa-roles" }, "Roles: " + roles));
+    menu.appendChild(el("div", { class: "sa-roles" }, "Roles on " + user.site + ": " + roles));
     MENU.forEach(function (item) {
-      if ((!item.host || location.hostname === item.host) && (item.privilege === null || user.privileges.indexOf(item.privilege) !== -1) && location.pathname.indexOf(item.href) !== 0) {
+      if ((item.privilege === null || (onSite(item.privilege) && user.privileges.indexOf(item.privilege) !== -1)) && location.pathname.indexOf(item.href) !== 0) {
         menu.appendChild(el("a", { href: item.href }, item.label));
       }
     });
-    if (user.privileges.length || off) menu.appendChild(privileges(user));
+    if (off || user.privileges.some(onSite)) menu.appendChild(privileges(user));
     menu.appendChild(el("a", { href: "/auth/logout.php" }, "Sign out"));
 
     function open(on) {

@@ -1,5 +1,5 @@
 {
-  "_comment": "The one role model for every Ken site. A role is a set of privileges; a person can hold several roles. sysadmin holds every privilege on every site. Read by siteauth.php (A2 sites) and mirrored by host's admin Worker (admin/src/auth.js).",
+  "_comment": "The one role model for every Ken site. A role is a set of privileges; a person can hold several roles. sysadmin holds every privilege on every site. sites says which privileges each website uses: a site lists only its own, and only a role whose privileges are all its own (or sysadmin) can be given there. Every privilege must be on at least one site. Read by siteauth.php (A2 sites) and mirrored by host's admin Worker (admin/src/auth.js).",
   "privileges": {
     "music": "Listen to the hinarios and browse their lyrics and chords",
     "emorph": "Use the eMorph beta app (agi.green/emorph)",
@@ -16,6 +16,10 @@
     "editor": ["site.chat", "site.preview"],
     "webdev": ["site.chat", "site.preview", "site.publish"],
     "sysadmin": ["*"]
+  },
+  "sites": {
+    "agi.green": ["emorph", "member", "users.manage"],
+    "centerfortheholylight.org": ["music", "site.chat", "site.preview", "site.publish"]
   },
   "aliases": {
     "music user": "music",

@@ -2,6 +2,7 @@
 // php web/siteauth/tests/privileges_test.php  (exit code 0 = all passed)
 // Switching one's own privileges off and on: in the library, then over HTTP against php -S.
 require __DIR__ . '/../siteauth.php';
+require __DIR__ . '/model.php';
 
 $failures = 0;
 function check($cond, $what) {
@@ -20,6 +21,7 @@ $config = [
     'users' => ['singer@example.org' => 'music', 'dev@example.org' => ['webdev', 'music']],
     'sysadmins' => ['ken@example.org'],
     'state_dir' => "$state/lib",
+    'roles_file' => testModel($state),
     'now' => function () use (&$clock) { return $clock; },
     'cookies' => [],
 ];
@@ -93,7 +95,7 @@ $root = "$state/www";
 mkdir("$root/auth", 0700, true);
 $lib = var_export(realpath(__DIR__ . '/../siteauth.php'), true);
 file_put_contents("$root/boot.php", "<?php require_once $lib; SiteAuth::boot(['site_name' => 'T', 'domain' => 'example.org', 'users' => ['singer@example.org' => 'music'],"
-    . " 'sysadmins' => ['ken@example.org'], 'state_dir' => " . var_export("$state/http", true) . ", 'cookie_secure' => false]);");
+    . " 'sysadmins' => ['ken@example.org'], 'state_dir' => " . var_export("$state/http", true) . ", 'roles_file' => " . var_export($config['roles_file'], true) . ", 'cookie_secure' => false]);");
 file_put_contents("$root/auth/me.php", '<?php require __DIR__ . "/../boot.php"; SiteAuth::handleMe();');
 file_put_contents("$root/auth/index.php", '<?php require __DIR__ . "/../boot.php"; SiteAuth::handleLogin();');
 file_put_contents("$root/gated.php", '<?php require __DIR__ . "/boot.php"; SiteAuth::requirePrivilege("music"); echo "the music";');
@@ -135,11 +137,21 @@ check($r[0] === 403 && strpos($r[1], 'the music') === false && strpos($r[1], '/a
 $r = $http('GET', '/auth/?next=/gated.php');
 check($r[0] === 200 && substr_count($r[1], 'name="on[]"') === count($all) && strpos($r[1], ' checked') === false && strpos($r[1], 'logout.php') !== false,
     '/auth/ shows every checkbox, unticked, and Sign out');
-$form = function ($on, $csrf) use ($http) { return $http('POST', '/auth/', http_build_query(['csrf' => $csrf, 'next' => '/gated.php', 'privileges' => 1, 'on' => $on])); };
+$form = function ($on, $csrf, $shown = null) use ($http, $all) { return $http('POST', '/auth/', http_build_query(['csrf' => $csrf, 'next' => '/gated.php', 'privileges' => 1, 'on' => $on, 'shown' => $shown === null ? $all : $shown])); };
 check($form(['music'], 'wrong')[0] === 200 && $http('GET', '/gated.php')[0] === 403, 'the form without its token changes nothing');
 $r = $form(['music'], $jar['siteauth-csrf']);
 check($r[0] === 303 && $r[2] === '/gated.php' && $http('GET', '/gated.php')[1] === 'the music', 'ticking it there brings the page back');
 check($http('GET', '/auth/me.php')[3]['privileges'] === ['music'], 'and only that one');
+
+
+// A page left open while a privilege was added: saving it says nothing about the new one.
+$jar['siteauth'] = SiteAuth::makeSession('ken@example.org', ['emorph']);
+$csrf = $http('GET', '/auth/me.php?held=1')[3]['csrf'];
+$before = array_values(array_diff($all, ['member', 'emorph']));
+$form(array_values(array_diff($before, ['music'])), $csrf, $before);
+check($http('GET', '/auth/me.php')[3]['off'] === ['music', 'emorph'], 'a privilege the page did not show stays as it was, on or off');
+$form(['music'], $csrf, []);
+check($http('GET', '/auth/me.php')[3]['off'] === ['music', 'emorph'], 'a form that does not say what it showed changes nothing');
 
 $jar = ['siteauth' => SiteAuth::makeSession('singer@example.org')];
 $csrf = $http('GET', '/auth/me.php?held=1')[3]['csrf'];

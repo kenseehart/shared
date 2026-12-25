@@ -1,6 +1,7 @@
 <?php
 // php web/siteauth/tests/siteauth_test.php  (exit code 0 = all passed)
 require __DIR__ . '/../siteauth.php';
+require __DIR__ . '/model.php';
 
 $failures = 0;
 function check($cond, $what) {
@@ -18,6 +19,7 @@ $config = [
     'users' => ['Singer@Example.org' => 'music user', 'dev@example.org' => ['webdev', 'music']],
     'sysadmins' => ['ken@example.org'],
     'state_dir' => $state,
+    'roles_file' => testModel($state),
     'mailer' => function ($to, $subject, $body) use (&$mail) { $mail[] = [$to, $subject, $body]; return true; },
     'now' => function () use (&$clock) { return $clock; },
     'cookies' => [],

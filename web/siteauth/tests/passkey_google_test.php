@@ -3,6 +3,7 @@
 // Passkeys against a software authenticator made here (P-256, Ed25519, RSA),
 // and Sign in with Google against a stubbed token endpoint.
 require __DIR__ . '/../siteauth.php';
+require __DIR__ . '/model.php';
 
 $failures = 0;
 function check($cond, $what) {
@@ -75,6 +76,7 @@ $config = [
     'site_name' => 'Test Site', 'domain' => 'example.org',
     'users' => ['singer@example.org' => 'music', 'dev@example.org' => 'webdev'],
     'state_dir' => $state,
+    'roles_file' => testModel($state),
     'mailer' => function ($to, $s, $b) use (&$mail) { $mail[] = $b; return true; },
     'now' => function () use (&$clock) { return $clock; },
     'cookies' => [],
