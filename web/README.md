@@ -23,3 +23,7 @@ See **`/home/ken/ws/shared/AGENTS.md`** for integration examples.
 
 `siteauth/`: the role model every site shares (`roles.json`) and a one-file
 PHP sign-in by emailed code for the A2 sites. See `siteauth/README.md`.
+
+## Languages
+
+`i18n/`: a page in the reader's own language, with the globe to pick one. See `i18n/README.md`.
