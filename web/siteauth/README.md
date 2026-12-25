@@ -21,6 +21,24 @@ A role is a set of privileges, and a person can hold several roles.
 site-admin Worker (`kenseehart/host` `admin/src/auth.js`, the webmaster chat
 on `admin.<domain>`) uses the same names.
 
+### Which website uses what (`sites`)
+
+Ken, 2026-12-24: "roles should be mapped to websites". `sites` in `roles.json`
+says which privileges each website uses, and it is the only place that does:
+
+- The checkboxes (badge menu, `/auth/`) and the badge's links show only this
+  site's. A sysadmin still holds every privilege; the rest just isn't listed.
+- A role is held on one site (each has its own `config.php`), and a site can
+  give only roles whose privileges are all its own, and `sysadmin`.
+- Nothing is guessed. These are errors: a privilege on no site, a site
+  `sites` doesn't name, a role given where it doesn't belong, and a page that
+  asks for a privilege its site doesn't list.
+- Saving the checkboxes leaves whatever they didn't show as it was.
+
+So a new privilege needs its site here, and a new site needs its line. A site
+that adds its own privileges at deploy (the church site's `music.edit`) must
+also add them to its own line in the merged file.
+
 Who holds which role is private and lives with each site: `sites.yaml` in
 `kenseehart/host` for the admin chat (`defaults.sysadmins` covers every site),
 and a site's `auth/config.php` for the PHP sign-in.
@@ -54,7 +72,7 @@ is one PHP file with no dependencies (PHP 7.4+).
   someone takes effect at once.
 - **Switching your own privileges off and on** (Ken, 2026-12-22: "checkboxes for
   all privileges available to enable or disable"). Everyone signed in gets a
-  checkbox per privilege they hold (a sysadmin: every one in `roles.json`), in
+  checkbox per privilege of this site that they hold (a sysadmin: all of them), in
   the badge's menu and on `/auth/`, to use the site as people without it do.
   `user()['privileges']`, `can()`, `requirePrivilege()` and `/auth/me.php` all
   answer with what the roles give minus what is switched off, so it can only
@@ -77,7 +95,7 @@ site/auth/badge.js                        copied here by the site's deploy
 site/auth/config.php                      site name, domain, users => roles
 site/auth/boot.php                        define('SITEAUTH',1); require lib; SiteAuth::boot(config)
 site/auth/index.php                       SiteAuth::handleLogin()    -> /auth/
-site/auth/logout.php, me.php              handleLogout(), handleMe() (JSON: who, privileges, off; ?held=1 adds the checkboxes; POST changes them)
+site/auth/logout.php, me.php              handleLogout(), handleMe() (JSON: who, privileges, off, site, here = the privileges this site uses; ?held=1 adds the checkboxes; POST changes them)
 site/auth/passkey.php, google.php         handlePasskey() (JSON), handleGoogle()
 site/auth/.htaccess, lib/.htaccess        deny boot.php, config.php, lib/
 ```
@@ -90,7 +108,7 @@ files in.
 ## The signed-in badge (`badge.js`)
 
 `<script src="/auth/badge.js" defer></script>` on a page shows who is signed
-in at the top right; hovering shows their roles, and a click opens a menu with
+in at the top right; hovering shows their roles on this site, and a click opens a menu with
 what they can open (Hinários for `music`, the Webdev agent for
 `site.publish`), "Your privileges" (the checkboxes) and Sign out. While some
 are switched off, the pill says how many ("2 off"). Signed out, it shows a Sign in link. It reads
@@ -108,6 +126,7 @@ never printed.
 ```bash
 php web/siteauth/tests/siteauth_test.php
 php web/siteauth/tests/privileges_test.php      # also over HTTP, on php -S
+php web/siteauth/tests/sites_test.php           # which site uses and lists what
 php web/siteauth/tests/passkey_google_test.php
 ```
 
