@@ -87,6 +87,37 @@ is one PHP file with no dependencies (PHP 7.4+).
   seeking. `SiteAuth::resolve()` refuses `..`, dotfiles and symlinks out of
   the root.
 
+### Several addresses, one account (`more_emails`)
+
+Ken, 2026-12-26: "multiple email addresses for the same account ID so that it
+doesn't matter which of a user's emails are selected". In a site's config:
+
+```php
+'users' => ['singer@example.org' => 'music'],
+'more_emails' => ['singer@example.org' => ['singer@home.example', 'singer@work.example']],
+```
+
+- Any of the addresses signs in, by code (mailed to the one typed), passkey or
+  Google, to the same account. Roles are given once, to the main address (the
+  one in `users` or `sysadmins`). A site without `more_emails` works as before.
+- `user()['email']` is always the main address, so whatever a site stores per
+  person follows the account with no change to the site. `signed_in_with` is
+  the address used. `SiteAuth::accountOf($email)` gives any address's main one,
+  or null; use it, not the config's keys, to ask whether an address is listed.
+- **Keep the main address as it is.** It names the account in what sites store.
+  Add a new address beside it; don't swap them.
+- An address already used as an account of its own can't be given to another:
+  that is an error. Nothing merges two accounts. Taking the old account off the
+  list and then linking its address works, but what sites stored under it
+  (saves, projects) stays under it, unseen until that is undone.
+- An address on two accounts, more addresses for someone who isn't listed, and
+  something that isn't an address are errors when the site starts, so no one
+  can sign in until it is fixed. Check a config in the site's deploy
+  (`SiteAuth::boot()` in the PHP command line) before it goes out.
+- A session and a passkey remember the address they came from. Taking an
+  address off an account ends both at once; the account's other addresses go on.
+- Only the config links addresses; people can't do it themselves.
+
 ### Using it on a site
 
 ```
@@ -95,7 +126,7 @@ site/auth/badge.js                        copied here by the site's deploy
 site/auth/config.php                      site name, domain, users => roles
 site/auth/boot.php                        define('SITEAUTH',1); require lib; SiteAuth::boot(config)
 site/auth/index.php                       SiteAuth::handleLogin()    -> /auth/
-site/auth/logout.php, me.php              handleLogout(), handleMe() (JSON: who, privileges, off, site, here = the privileges this site uses; ?held=1 adds the checkboxes; POST changes them)
+site/auth/logout.php, me.php              handleLogout(), handleMe() (JSON: who, signed_in_with, privileges, off, site, here = the privileges this site uses; ?held=1 adds the checkboxes; POST changes them)
 site/auth/passkey.php, google.php         handlePasskey() (JSON), handleGoogle()
 site/auth/.htaccess, lib/.htaccess        deny boot.php, config.php, lib/
 ```
@@ -126,6 +157,7 @@ never printed.
 ```bash
 php web/siteauth/tests/siteauth_test.php
 php web/siteauth/tests/privileges_test.php      # also over HTTP, on php -S
+php web/siteauth/tests/emails_test.php          # several addresses, one account
 php web/siteauth/tests/sites_test.php           # which site uses and lists what
 php web/siteauth/tests/passkey_google_test.php
 ```

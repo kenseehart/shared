@@ -186,6 +186,40 @@ check($r === 'google-unverified', 'an unverified Google email is refused');
 list($r) = $googleSignIn(function ($q) use ($good) { return ['email' => 'stranger@gmail.com'] + $good($q); });
 check($r === 'google-noaccess' && SiteAuth::user() === null, 'a Google account with no role here is refused');
 
+list($r) = $googleSignIn(function ($q) use ($good) { return ['email' => 'Singer@home.example'] + $good($q); });
+check($r === 'google-noaccess', 'nor one whose address is on no account');
+
+// One account, two addresses (more_emails): Google and passkeys, whichever address they prove.
+$plain = $config;
+$config['more_emails'] = ['singer@example.org' => ['singer@home.example']];
+list($r) = $googleSignIn(function ($q) use ($good) { return ['email' => 'Singer@home.example'] + $good($q); });
+check($r === 'ok' && SiteAuth::user()['email'] === 'singer@example.org', 'Google with the second address signs in to the account');
+$had = array_keys(SiteAuth::passkeysOf('singer@example.org'));
+check(count($had) === 3 && array_keys(SiteAuth::passkeysOf('singer@home.example')) === $had, 'its passkeys are the account\'s, seen from either address');
+$b = new Authenticator(-7);
+$o = SiteAuth::passkeyOp(['op' => 'register-options']);
+check($o['user']['name'] === 'singer@example.org' && array_column($o['excludeCredentials'], 'id') === $had, 'a new passkey is for the account, and skips the ones it has');
+SiteAuth::passkeyOp(['op' => 'register', 'credential' => $b->create($o['challenge'])]);
+SiteAuth::signOut();
+$use = function ($cfg) use ($b) {
+    SiteAuth::boot($cfg);
+    $o = SiteAuth::passkeyOp(['op' => 'login-options']);
+    return SiteAuth::passkeyOp(['op' => 'login', 'credential' => $b->get($o['challenge'])])['email'];
+};
+check($use($config) === 'singer@example.org' && SiteAuth::user()['email'] === 'singer@example.org', 'a passkey added from the second address signs in to the account');
+check($fails(function () use ($use, $plain) { $use($plain); }), 'and stops when that address is taken off it');
+check(count(SiteAuth::passkeysOf('singer@example.org')) === 3 && SiteAuth::passkeysOf('singer@home.example') === [], 'the account keeps its own');
+// A passkey someone added under an address before it was linked goes with the address.
+$own = ['users' => ['singer@home.example' => 'music'] + $plain['users']] + $plain;
+check($use($own) === 'singer@home.example' && $use($config) === 'singer@example.org', 'a passkey from before the linking signs in to the account the address is on now');
+SiteAuth::boot(['cookies' => ['__Host-siteauth' => SiteAuth::makeSession('dev@example.org')]] + $config);
+SiteAuth::passkeyOp(['op' => 'remove', 'id' => b64u($b->credId)]);
+check(count(SiteAuth::passkeysOf('singer@example.org')) === 4, 'nobody else can remove it');
+SiteAuth::boot(['cookies' => ['__Host-siteauth' => SiteAuth::makeSession('singer@example.org')]] + $config);
+SiteAuth::passkeyOp(['op' => 'remove', 'id' => b64u($b->credId)]);
+check(array_keys(SiteAuth::passkeysOf('singer@example.org')) === $had, 'the person can, from any of their addresses');
+$config = $plain;
+
 // Stage (stage.<domain>, its own state): Google and passkeys answer to the stage name; any other
 // name is the configured domain.
 $_SERVER['HTTP_HOST'] = 'stage.example.org';

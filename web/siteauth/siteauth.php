@@ -12,7 +12,8 @@
  * Sign-in is a six-digit code mailed to the person's address, a passkey
  * (WebAuthn; add one after signing in), or Sign in with Google when the site
  * has a Google client: no passwords to keep or leak. Each way proves an email
- * address; the site's own config decides what that address may do. The session is a cookie signed with a key that lives
+ * address; the site's own config decides whose account that is and what it may do. An account can have
+ * more than one address (more_emails): any of them signs in to it. The session is a cookie signed with a key that lives
  * outside the web root; roles are looked up on every request, so removing
  * someone from the config takes effect at once.
  *
@@ -56,6 +57,9 @@ final class SiteAuth
      *   domain      "centerfortheholylight.org"
      *   users       [email => role or [roles]] for this site
      *   sysadmins   [email, ...]: every privilege (optional)
+     *   more_emails [email => [more addresses of the same account]] (optional). The key is the account's
+     *               main address, the one in users or sysadmins: it names the account everywhere
+     *               (user()['email'], and so whatever a site stores per person).
      *   state_dir   where the signing key and pending codes live; must be
      *               outside the web root (default: ~/.siteauth/<domain>)
      *   roles_file  default: roles.json next to this file
@@ -85,6 +89,7 @@ final class SiteAuth
         $home = self::homeDir();
         $config += [
             'sysadmins' => [],
+            'more_emails' => [],
             'state_dir' => $home . '/.siteauth/' . $domain,
             'roles_file' => __DIR__ . '/roles.json',
             'auth_path' => '/auth',
@@ -103,6 +108,7 @@ final class SiteAuth
             throw new SiteAuthError("{$config['roles_file']} does not say which privileges $domain uses (sites)");
         }
         self::$cfg['people'] = self::people($config['users'], $config['sysadmins']);
+        self::$cfg['account_of'] = self::accounts(self::$cfg['people'], $config['more_emails']);
         self::$secret = self::loadSecret($config['state_dir']);
         if (self::$cfg['google'] === null) {
             $g = @file_get_contents(self::$cfg['state_dir'] . '/google.json');
@@ -199,6 +205,37 @@ final class SiteAuth
         return $out;
     }
 
+    /**
+     * every address that signs in => the main address of its account. An address on two accounts, or given
+     * to an account that isn't in users or sysadmins, is an error: whose it is is never guessed.
+     */
+    private static function accounts(array $people, $more)
+    {
+        if (!is_array($more)) throw new SiteAuthError('siteauth config: more_emails is a list of email => [more addresses]');
+        $of = [];
+        foreach ($people as $main => $roles) $of[$main] = $main;
+        foreach ($more as $email => $extra) {
+            $main = self::normalEmail($email);
+            if ($main === null) throw new SiteAuthError("not an email address: $email");
+            if (!isset($people[$main])) throw new SiteAuthError("more_emails: $main is not the main address of an account here (users, sysadmins)");
+            foreach ((array)$extra as $a) {
+                $e = self::normalEmail($a);
+                if ($e === null) throw new SiteAuthError("not an email address: $a");
+                if (isset($people[$e])) throw new SiteAuthError("more_emails: $e, given to $main, is an account of its own here");
+                if (isset($of[$e])) throw new SiteAuthError("more_emails: $e is given to both {$of[$e]} and $main");
+                $of[$e] = $main;
+            }
+        }
+        return $of;
+    }
+
+    /** The main address of the account that $email signs in to, or null if it has no access here. */
+    public static function accountOf($email)
+    {
+        $e = self::normalEmail($email);
+        return $e !== null && isset(self::$cfg['account_of'][$e]) ? self::$cfg['account_of'][$e] : null;
+    }
+
     private static function normalEmail($email)
     {
         $e = strtolower(trim((string)$email));
@@ -261,7 +298,8 @@ final class SiteAuth
     }
 
     /**
-     * ['email', 'roles', 'privileges', 'off'] or null. privileges: what this person may do now, so
+     * ['email', 'signed_in_with', 'roles', 'privileges', 'off'] or null. email: the account's main address,
+     * whichever of its addresses was used, so store and compare by it. signed_in_with: the one that was. privileges: what this person may do now, so
      * without the ones they switched off. off: those, of the ones their roles give them. Decide by
      * privileges (or can()), never by roles: a role stays listed while its privileges are off.
      */
@@ -271,9 +309,10 @@ final class SiteAuth
         self::$user = null;
         $s = self::session();
         if ($s !== null) {
-            $roles = self::$cfg['people'][$s['e']];
+            $account = self::accountOf($s['e']);
+            $roles = self::$cfg['people'][$account];
             $held = self::privilegesOf($roles);
-            self::$user = ['email' => $s['e'], 'roles' => $roles,
+            self::$user = ['email' => $account, 'signed_in_with' => $s['e'], 'roles' => $roles,
                            'privileges' => array_values(array_diff($held, $s['off'])),
                            'off' => array_values(array_intersect($held, $s['off']))];
         }
@@ -284,7 +323,7 @@ final class SiteAuth
     private static function session()
     {
         $s = self::verifySession(self::cookie(self::sessionCookie()));
-        return $s !== null && isset(self::$cfg['people'][$s['e']]) ? $s : null;
+        return $s !== null && self::accountOf($s['e']) !== null ? $s : null;
     }
 
     // ------------------------------------------------------------------
@@ -313,7 +352,7 @@ final class SiteAuth
     {
         $s = self::session();
         if ($s === null) throw new SiteAuthError('Sign in first.');
-        $held = self::privilegesOf(self::$cfg['people'][$s['e']]);
+        $held = self::privilegesOf(self::$cfg['people'][self::accountOf($s['e'])]);
         foreach ($off as $p) {
             if (!is_string($p) || !in_array($p, $held, true)) throw new SiteAuthError("That is not a privilege you hold.");
         }
@@ -366,7 +405,11 @@ final class SiteAuth
     private static function b64($s) { return rtrim(strtr(base64_encode($s), '+/', '-_'), '='); }
     private static function unb64($s) { return base64_decode(strtr($s, '-_', '+/'), true); }
 
-    /** $off: the privileges this session has switched off. $exp: when it ends (default: session_days from now). */
+    /**
+     * The session holds the address that signed in, not its account, so taking an address off an account
+     * ends what it signed in to.
+     * $off: the privileges this session has switched off. $exp: when it ends (default: session_days from now).
+     */
     public static function makeSession($email, array $off = [], $exp = null)
     {
         $now = self::now();
@@ -444,7 +487,7 @@ final class SiteAuth
     public static function sendCode($email)
     {
         $e = self::normalEmail($email);
-        if ($e === null || !isset(self::$cfg['people'][$e])) return 'ignored';
+        if ($e === null || self::accountOf($e) === null) return 'ignored';
         $now = self::now();
         $rec = self::readCode($e);
         $recent = array_values(array_filter($rec['sent'], function ($t) use ($now) { return $t > $now - 3600; }));
@@ -475,7 +518,7 @@ final class SiteAuth
     {
         $e = self::normalEmail($email);
         $code = preg_replace('/\D/', '', (string)$code);
-        if ($e === null || strlen($code) !== 6 || !isset(self::$cfg['people'][$e])) return false;
+        if ($e === null || strlen($code) !== 6 || self::accountOf($e) === null) return false;
         $rec = self::readCode($e);
         if (empty($rec['hash']) || $rec['exp'] < self::now() || $rec['tries'] >= self::CODE_TRIES) return false;
         if (!hash_equals($rec['hash'], self::codeHash($e, $code))) {
@@ -580,7 +623,8 @@ final class SiteAuth
         }
 
         $u = self::user();
-        $who = $u ? '<p class="who">Signed in as <b>' . self::h($u['email']) . '</b> (' . self::h(implode(', ', $u['roles']) . ' on ' . self::$cfg['domain'])
+        $who = $u ? '<p class="who">Signed in as <b>' . self::h($u['email']) . '</b>'
+            . ($u['signed_in_with'] !== $u['email'] ? ', with ' . self::h($u['signed_in_with']) : '') . ' (' . self::h(implode(', ', $u['roles']) . ' on ' . self::$cfg['domain'])
             . '). <a href="logout.php">Sign out</a></p>' : '';
         if (isset($_GET['error']) && $msg === '') {
             $errors = [
@@ -673,7 +717,8 @@ final class SiteAuth
     // ------------------------------------------------------------------
     // Passkeys (WebAuthn). A signed-in person adds one; later it signs them
     // in without a code. Kept in <state_dir>/passkeys.json, by credential id:
-    // the email it proves, its public key, its signature counter. The
+    // the email it proves (the address that was signed in when it was added,
+    // so it works for as long as that address is on an account), its public key, its signature counter. The
     // challenge rides in a short-lived signed cookie, so nothing is pending
     // on the server. Attestation is not asked for ("none"): the site trusts
     // the key because a signed-in person added it, not because of its maker.
@@ -727,9 +772,12 @@ final class SiteAuth
         return $keys;
     }
 
+    /** The passkeys of the account $email signs in to, whichever of its addresses added them. */
     public static function passkeysOf($email)
     {
-        return array_filter(self::passkeys(), function ($k) use ($email) { return $k['email'] === $email; });
+        $account = self::accountOf($email);
+        if ($account === null) return [];
+        return array_filter(self::passkeys(), function ($k) use ($account) { return self::accountOf($k['email']) === $account; });
     }
 
     private static function userHandle($email)
@@ -789,7 +837,7 @@ final class SiteAuth
         $id = self::b64($ad['credId']);
         if (!isset($cred['rawId']) || !hash_equals($id, (string)$cred['rawId'])) throw new SiteAuthError('The passkey sent something unexpected.');
         $key = self::coseKey($ad['cose']);
-        $email = $u['email'];
+        $email = $u['signed_in_with'];
         $now = self::now();
         $label = trim(preg_replace('/[\x00-\x1f]/', '', (string)$label));
         self::passkeys(function ($keys) use ($id, $key, $email, $ad, $label, $now) {
@@ -808,7 +856,7 @@ final class SiteAuth
                 'userVerification' => 'preferred', 'timeout' => self::PASSKEY_TTL * 1000, 'allowCredentials' => []];
     }
 
-    /** Checks an assertion; signs in and returns the email, or throws. */
+    /** Checks an assertion; signs in and returns the account's main address, or throws. */
     public static function passkeyLogin(array $cred)
     {
         $ch = self::takeChallenge('login');
@@ -824,23 +872,24 @@ final class SiteAuth
         if (!self::verifySig($k, $authData . hash('sha256', $client, true), $sig)) throw new SiteAuthError('The passkey could not be checked.');
         if (($k['count'] > 0 || $ad['count'] > 0) && $ad['count'] <= $k['count']) throw new SiteAuthError('This passkey looks copied, so it was refused.');
         $email = $k['email'];
-        if (!isset(self::$cfg['people'][$email])) throw new SiteAuthError('That address has no access here now.');
+        $account = self::accountOf($email);
+        if ($account === null) throw new SiteAuthError('That address has no access here now.');
         $now = self::now();
         self::passkeys(function ($keys) use ($id, $ad, $now) {
             if (isset($keys[$id])) { $keys[$id]['count'] = $ad['count']; $keys[$id]['used'] = $now; }
             return $keys;
         });
         self::startSession($email);
-        return $email;
+        return $account;
     }
 
     public static function passkeyRemove($id)
     {
         $u = self::user();
         if (!$u) throw new SiteAuthError('Sign in first.');
-        $email = $u['email'];
-        self::passkeys(function ($keys) use ($id, $email) {
-            if (isset($keys[$id]) && $keys[$id]['email'] === $email) unset($keys[$id]);
+        $account = $u['email'];
+        self::passkeys(function ($keys) use ($id, $account) {
+            if (isset($keys[$id]) && self::accountOf($keys[$id]['email']) === $account) unset($keys[$id]);
             return $keys;
         });
     }
@@ -1108,7 +1157,7 @@ JS;
         $verified = $claims['email_verified'] ?? false;
         if ($verified !== true && $verified !== 'true') return 'google-unverified';
         $email = self::normalEmail($claims['email'] ?? '');
-        if ($email === null || !isset(self::$cfg['people'][$email])) return 'google-noaccess';
+        if ($email === null || self::accountOf($email) === null) return 'google-noaccess';
         self::startSession($email);
         return 'ok';
     }
