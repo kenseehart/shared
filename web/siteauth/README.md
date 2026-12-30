@@ -66,7 +66,9 @@ is one PHP file with no dependencies (PHP 7.4+).
   serve every site: add `https://<domain>/auth/google.php` for each site as
   an authorized redirect URI.
 - **Session**: an HMAC-signed `__Host-` cookie (HTTPS only, HttpOnly,
-  SameSite=Lax), 30 days. The key is made on first use in
+  SameSite=Lax), 30 days (`session_days`). With `'session_renew' => true` every visit
+  starts them again, at most once a day (`/auth/me.php`, which the badge asks on every
+  page): only someone away that long signs in again. The key is made on first use in
   `~/.siteauth/<domain>/secret`, outside the web root, and never leaves the
   server. Roles are read from the config on every request, so removing
   someone takes effect at once.
@@ -159,6 +161,7 @@ php web/siteauth/tests/siteauth_test.php
 php web/siteauth/tests/privileges_test.php      # also over HTTP, on php -S
 php web/siteauth/tests/emails_test.php          # several addresses, one account
 php web/siteauth/tests/sites_test.php           # which site uses and lists what
+php web/siteauth/tests/renew_test.php           # a visit starts the days again (session_renew)
 php web/siteauth/tests/passkey_google_test.php
 ```
 

@@ -65,7 +65,9 @@ final class SiteAuth
      *   roles_file  default: roles.json next to this file
      *   auth_path   URL of the sign-in pages (default "/auth")
      *   mail_from   default "no-reply@<domain>"
-     *   session_days default 30
+     *   session_days default 30: how long a sign-in lasts
+     *   session_renew true: every visit starts those days again, so only someone who stays away that long has
+     *               to sign in again (default false). Browsers keep a cookie 400 days at most.
      *   mailer      optional callable($to, $subject, $body): bool (tests)
      *   now         optional callable(): int (tests)
      *   cookies     optional array to read cookies from (tests)
@@ -95,6 +97,7 @@ final class SiteAuth
             'auth_path' => '/auth',
             'mail_from' => 'no-reply@' . $domain,
             'session_days' => 30,
+            'session_renew' => false,
             'mailer' => null,
             'now' => null,
             'cookies' => null,
@@ -532,6 +535,21 @@ final class SiteAuth
         return true;
     }
 
+    /**
+     * With session_renew: the signed-in person's session starts its days again, as it is otherwise (the address,
+     * what is switched off). At most once a day, since a reply that is late would put back what another request
+     * changed meanwhile (a sign-out, a privilege). Called by me.php, which the badge asks on every page and no
+     * cache keeps. Someone no longer in the config has no session, so nothing to renew.
+     */
+    private static function renewSession()
+    {
+        if (!self::$cfg['session_renew']) return;
+        $s = self::session();
+        $days = 86400 * self::$cfg['session_days'];
+        if ($s === null || $s['exp'] > self::now() + $days - 86400) return;
+        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], $s['off']), $days);
+    }
+
     private static function startSession($email)
     {
         self::setCookie(self::sessionCookie(), self::makeSession($email), 86400 * self::$cfg['session_days']);
@@ -682,7 +700,7 @@ final class SiteAuth
                 if (!is_array($body) || !isset($body['off']) || !is_array($body['off'])) throw new SiteAuthError('Bad request.');
                 self::csrfHeaderCheck();
                 self::setPrivilegesOff($body['off']);
-            }
+            } else self::renewSession();
             $u = self::user();
             if ($u !== null) $u += ['site' => self::$cfg['domain'], 'here' => self::sitePrivileges()];
             if ($u !== null && ($post || isset($_GET['held']))) $u += ['held' => self::heldPrivileges(), 'csrf' => self::csrfToken()];
