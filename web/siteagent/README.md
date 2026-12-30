@@ -23,20 +23,21 @@ deploy puts it live.
   conversation is a JSON file beside siteauth's state, outside the web root.
 - Refusals use the server-side fallback (`fallbacks: "default"`).
 
+- **Pictures** (Ken, 2026-12-30: admins add content). The page makes one smaller (1600 pixels at most) and sends
+  it with the request; Claude sees it, and it is published in `/images/`.
+- **Published changes**: everybody's, with who asked and when, whether the live site has it yet (`deployed` in the
+  config: the commit the site was built from), and Undo, which puts the files back as one more commit, unless one
+  of them was changed again since.
+- **What it costs** is counted per month (`ledger-YYYY-MM.json` in the state folder). `month_usd` stops it for the
+  month before a call that could pass it; without that only the API key's own limit does.
+
 ## Secrets
 
-The agent reads one JSON file outside the web root,
-`~/.siteauth/<domain>/agent.json` on the server (mode 600):
-
-```json
-{"anthropic_api_key": "...", "github_token": "..."}
-```
-
-The site's deploy writes it from two repository secrets, `ANTHROPIC_API_KEY`
-and `SITE_AGENT_GITHUB_TOKEN` (a fine-grained token with Contents read and
-write on the site's repo only). Until both exist the page says it is not set
-up. A push made with that token runs the deploy like any other push to the
-branch.
+An Anthropic API key and a fine-grained GitHub token (Contents read and write on the site's repo only), as the
+config's `secrets`: `{anthropic_api_key, github_token}`, or as `secrets_file`, a JSON file with the two, outside the
+web root (mode 600). Until both are there the page says it is not set up. A push made with the token runs the
+deploy like any other push to the branch. On centerfortheholylight.org an admin types them on the site
+(`site/webdev/Keys.php` in kenseehart/daime).
 
 ## Using it on a site
 

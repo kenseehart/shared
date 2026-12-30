@@ -24,7 +24,8 @@ class FakeRepo {
     public $calls = [];
     private $n = 0;
     function __construct($files) { $this->files = $files; $this->commits['c0'] = $files; }
-    static function sha($s) { return sha1($s); }
+    static function sha($s) { return sha1('blob ' . strlen($s) . "\0" . $s); }    // as git names it
+    public $blobs = [];
     function treeFor($files, $prefix) {
         // the tree object for directory $prefix ('' = root), named by content
         $entries = [];
@@ -61,11 +62,21 @@ class FakeRepo {
             foreach ($this->commits as $files) foreach ($files as $t) if (self::sha($t) === $m[1]) return [200, ['content' => chunk_split(base64_encode($t), 60, "\n")]];
             return [404, null];
         }
+        if ($method === 'POST' && $path === '/git/blobs') {
+            $t = base64_decode($body['content']);
+            $this->blobs[self::sha($t)] = $t;
+            return [201, ['sha' => self::sha($t)]];
+        }
+        if ($method === 'GET' && preg_match('#^/compare/(\w+)\.\.\.(\w+)$#', $path, $m)) {
+            $order = array_keys($this->commits);
+            return [200, ['status' => array_search($m[1], $order) <= array_search($m[2], $order) ? 'ahead' : 'behind']];
+        }
         if ($method === 'POST' && $path === '/git/trees') {
             preg_match('#^T:(\w+):$#', $body['base_tree'], $m);
             $files = $this->commits[$m[1]];
             foreach ($body['tree'] as $e) {
                 if (array_key_exists('sha', $e) && $e['sha'] === null) unset($files[$e['path']]);
+                elseif (isset($e['sha'])) $files[$e['path']] = $this->blob($e['sha']);
                 else $files[$e['path']] = $e['content'];
             }
             $id = 'n' . (++$this->n);
@@ -85,6 +96,11 @@ class FakeRepo {
         }
         return [404, null];
     }
+    function blob($sha) {
+        if (isset($this->blobs[$sha])) return $this->blobs[$sha];
+        foreach ($this->commits as $files) foreach ($files as $t) if (self::sha($t) === $sha) return $t;
+        throw new Exception("GitHub has no blob $sha");
+    }
     public $pending = [];
     public $messages = [];
     // Someone else pushes a change.
@@ -97,16 +113,16 @@ class FakeRepo {
     }
 }
 
-function reply($stop, array $content) {
+function reply($stop, array $content, array $usage = [], $model = 'claude-opus-5-5') {
     return new Response(200, ['Content-Type' => 'application/json'], json_encode([
-        'id' => 'msg_' . bin2hex(random_bytes(3)), 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-opus-5-5',
-        'stop_reason' => $stop, 'stop_sequence' => null, 'content' => $content, 'usage' => ['input_tokens' => 1, 'output_tokens' => 1],
+        'id' => 'msg_' . bin2hex(random_bytes(3)), 'type' => 'message', 'role' => 'assistant', 'model' => $model,
+        'stop_reason' => $stop, 'stop_sequence' => null, 'content' => $content, 'usage' => $usage + ['input_tokens' => 1, 'output_tokens' => 1],
     ]));
 }
 function edit($id, array $input) { return ['type' => 'tool_use', 'id' => $id, 'name' => 'str_replace_based_edit_tool', 'input' => $input]; }
 
 $sent = [];
-function agent($repo, array $replies, &$sent, $email = 'ken@example.org', $state = null) {
+function agent($repo, array $replies, &$sent, $email = 'ken@example.org', $state = null, array $more = []) {
     static $dir;
     $dir = $state ?: ($dir ?: sys_get_temp_dir() . '/siteagent-test-' . bin2hex(random_bytes(4)));
     $stack = HandlerStack::create(new MockHandler($replies));
@@ -116,7 +132,7 @@ function agent($repo, array $replies, &$sent, $email = 'ken@example.org', $state
         'site_name' => 'Test Church', 'domain' => 'example.org', 'repo' => 'owner/repo', 'site_dir' => 'church.org/site',
         'email' => $email, 'state_dir' => $dir, 'secrets' => ['anthropic_api_key' => 'k', 'github_token' => 't'],
         'client' => $client, 'github' => $repo,
-    ]);
+    ] + $more);
 }
 function run(SiteAgent $a, $max = 10) { for ($i = 0; $i < $max; $i++) { $v = $a->step(); if ($v['done']) return $v; } return $v; }
 
@@ -223,6 +239,84 @@ try { $f->send('hi'); check(false, 'send refused when not set up'); } catch (Sit
 // ---- People have separate conversations.
 $g = agent($repo, [], $sent, 'other@example.org');
 check($g->view()['log'] === [], 'each person has their own conversation');
+
+// ---- What was published: when it is live, and undoing it.
+$dir = sys_get_temp_dir() . '/siteagent-test-' . bin2hex(random_bytes(4));
+$repo = new FakeRepo(['church.org/site/index.html' => "<h1>One</h1>\n", 'church.org/site/old.html' => 'old']);
+$deployed = 'c0';
+$live = ['deployed' => function () use (&$deployed) { return $deployed; }];
+$h = agent($repo, [
+    reply('tool_use', [edit('x1', ['command' => 'str_replace', 'path' => '/index.html', 'old_str' => 'One', 'new_str' => 'Two']),
+                       edit('x2', ['command' => 'create', 'path' => '/new.html', 'file_text' => 'new']), ['type' => 'tool_use', 'id' => 'x3', 'name' => 'delete_file', 'input' => ['path' => '/old.html']]]),
+    reply('end_turn', [['type' => 'text', 'text' => 'Done.']]),
+    reply('end_turn', [['type' => 'text', 'text' => 'Fine.']]),
+], $sent, 'ken@example.org', $dir, $live);
+$h->send('Make it two');
+run($h);
+list($c) = $h->changes();
+check($c['request'] === 'Make it two' && $c['by'] === 'ken@example.org' && $c['files'] === ['/index.html', '/new.html', '/old.html'] && $c['live'] === null, 'a published change is listed, and is not live yet');
+$calls = count($repo->calls);
+$h->changes();
+check(count($repo->calls) === $calls, 'GitHub is asked once per deploy, not once per look');
+$first = $c['commit'];
+$repo->push('church.org/site/style.css', 'x');
+$deployed = $repo->head;
+check($h->changes()[0]['live'] !== null, 'it is live once the site is built from it, or from a later commit');
+$h->undo($first);
+check($repo->files['church.org/site/index.html'] === "<h1>One</h1>\n" && $repo->files['church.org/site/old.html'] === 'old' && !isset($repo->files['church.org/site/new.html'])
+    && $repo->files['church.org/site/style.css'] === 'x', 'undo puts back what was changed, added and deleted, and nothing else');
+list($u, $c) = $h->changes();
+check($c['undone'] === $u['commit'] && $u['undoes'] === $first && $u['live'] === null, 'the undo is a change of its own');
+try { $h->undo($first); check(false, 'undone twice'); } catch (SiteAgentError $x) { check(strpos($x->getMessage(), 'already') !== false, 'not undone twice'); }
+$h->undo($u['commit']);
+check($repo->files['church.org/site/index.html'] === "<h1>Two</h1>\n" && !isset($repo->files['church.org/site/old.html']), 'an undo can be undone');
+$h->send('Thanks');
+run($h);
+check(strpos((string)end($sent)['request']->getBody(), 'I undid this published change: Make it two') !== false, 'Claude is told of the undo');
+$again = $h->changes()[0]['commit'];
+$repo->push('church.org/site/index.html', "<h1>Three</h1>\n");
+$before = $repo->head;
+try { $h->undo($again); check(false, 'undid over a later change'); } catch (SiteAgentError $x) { check($repo->head === $before && strpos($x->getMessage(), 'changed again') !== false, 'a file changed since stops the undo'); }
+$other = agent($repo, [], $sent, 'other@example.org', $dir, $live);
+check(count($other->changes()) === 3 && $other->view()['log'] === [], 'everybody sees what was published');
+
+// ---- Pictures.
+$png = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+$dir = sys_get_temp_dir() . '/siteagent-test-' . bin2hex(random_bytes(4));
+$repo = new FakeRepo(['church.org/site/index.html' => 'home', 'church.org/site/images/our-garden.png' => 'another']);
+$p = agent($repo, [
+    reply('tool_use', [edit('p1', ['command' => 'view', 'path' => '/']), edit('p2', ['command' => 'create', 'path' => '/index.html', 'file_text' => '<img src="/images/our-garden-2.png" alt="The garden">']),
+                       ['type' => 'tool_use', 'id' => 'p3', 'name' => 'delete_file', 'input' => ['path' => '/images/two.png']]]),
+    reply('end_turn', [['type' => 'text', 'text' => 'There it is.']]),
+], $sent, 'ken@example.org', $dir);
+foreach (['<svg xmlns="http://www.w3.org/2000/svg"/>', '<?php echo 1;', ''] as $bad) {
+    try { $p->picture('x.png', $bad); check(false, 'took what is no picture'); } catch (SiteAgentError $x) { check(true, 'what is no picture is refused, whatever its name'); }
+}
+$p->picture('Our Garden.PNG', $png);
+check($p->picture('../two.php', $png)['pictures'] === ['our-garden.png', 'two.png'], 'pictures wait for the request, under plain names');
+$p->send('Put the garden on the home page');
+run($p);
+$first = json_decode((string)$sent[count($sent) - 2]['request']->getBody(), true)['messages'][0]['content'];
+check($first[0]['type'] === 'image' && strpos($first[1]['text'], '/images/our-garden-2.png, 1 by 1') !== false && end($first)['text'] === 'Put the garden on the home page', 'Claude sees the picture and where it will be');
+check($repo->files['church.org/site/images/our-garden-2.png'] === $png && $repo->files['church.org/site/images/our-garden.png'] === 'another', 'it is published, not over another of that name');
+check(!isset($repo->files['church.org/site/images/two.png']) && $p->view()['pictures'] === [], 'one that Claude takes out is not');
+$p->undo($p->changes()[0]['commit']);
+check(!isset($repo->files['church.org/site/images/our-garden-2.png']) && $repo->files['church.org/site/index.html'] === 'home', 'and an undo takes it off again');
+
+// ---- What it costs.
+$dir = sys_get_temp_dir() . '/siteagent-test-' . bin2hex(random_bytes(4));
+$use = ['input_tokens' => 1000, 'output_tokens' => 2000, 'cache_creation_input_tokens' => 4000, 'cache_read_input_tokens' => 10000];
+$m = agent($repo, [reply('tool_use', [edit('m1', ['command' => 'view', 'path' => '/'])], $use), reply('end_turn', [['type' => 'text', 'text' => 'Ok.']], $use, 'claude-opus-4-8')], $sent, 'ken@example.org', $dir, ['month_usd' => 1]);
+$m->send('Look');
+run($m);
+$l = $m->ledger();
+check(abs($l['usd'] - (0.066 + 0.085)) < 1e-9 && $l['requests'] === 1, 'the calls are counted at each model\'s price, a request once');
+$full = agent($repo, [], $sent, 'ken@example.org', $dir, ['month_usd' => 0.1]);
+try { $full->send('More'); check(false, 'over the limit'); } catch (SiteAgentError $x) { check(strpos($x->getMessage(), 'used up') !== false, 'nothing starts over the month\'s limit'); }
+$near = agent($repo, [], $sent, 'ken@example.org', $dir, ['month_usd' => 0.4]);
+$near->send('More');
+check(strpos(json_encode(run($near)), 'used up') !== false && $near->ledger()['usd'] === $l['usd'], 'nor a call that could pass it');
+check(agent($repo, [], $sent, 'ken@example.org', $dir)->ledger() === $l, 'without a limit it is counted too');
 
 echo $failures ? "\n$failures failed\n" : "\nall passed\n";
 exit($failures ? 1 : 0);
