@@ -50,8 +50,9 @@ is one PHP file with no dependencies (PHP 7.4+).
 
 - **Sign-in by emailed code.** The person types their address and gets a
   six-digit code (10 minutes, one use, five wrong guesses void it, at most
-  one a minute and five an hour). Only addresses with a role get a code, and
-  the page says the same thing either way. No passwords exist.
+  one a minute and five an hour, however many requests come at once). Only
+  addresses with a role get a code, and the page says the same thing either
+  way. No passwords exist.
 - **Passkeys** (WebAuthn, Ken 2026-12-05). A signed-in person adds one on
   `/auth/` (the badge's "Passkeys" item); later "Sign in with a passkey" uses
   it, no code. Stored per site in `~/.siteauth/<domain>/passkeys.json` (public
@@ -162,6 +163,7 @@ php web/siteauth/tests/privileges_test.php      # also over HTTP, on php -S
 php web/siteauth/tests/emails_test.php          # several addresses, one account
 php web/siteauth/tests/sites_test.php           # which site uses and lists what
 php web/siteauth/tests/renew_test.php           # a visit starts the days again (session_renew)
+php web/siteauth/tests/codes_test.php           # the limits on codes, also for many requests at once
 php web/siteauth/tests/mail_test.php            # the headers of the mail with a code
 php web/siteauth/tests/passkey_google_test.php
 ```
