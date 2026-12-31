@@ -318,9 +318,24 @@ final class SiteAuth
     {
         $file = self::codeFile($email);
         $tmp = $file . '.' . bin2hex(random_bytes(4));
-        file_put_contents($tmp, json_encode($rec), LOCK_EX);
-        @chmod($tmp, 0600);
-        rename($tmp, $file);
+        $text = json_encode($rec);
+        // A guess that isn't counted must not be answered, so a write that fails (a full disk) is an error.
+        if (@file_put_contents($tmp, $text) !== strlen($text) || !chmod($tmp, 0600) || !@rename($tmp, $file)) {
+            @unlink($tmp);
+            throw new SiteAuthError('siteauth cannot write its codes');
+        }
+    }
+
+    /** $fn(the record of $email's code), one request at a time: guesses sent together are counted one by one. */
+    private static function withCode($email, callable $fn)
+    {
+        $lock = @fopen(self::codeFile($email) . '.lock', 'c');
+        if (!$lock || !flock($lock, LOCK_EX)) throw new SiteAuthError('siteauth cannot lock its codes');
+        try {
+            return $fn(self::readCode($email));
+        } finally {
+            fclose($lock);      // and unlocks it
+        }
     }
 
     private static function codeHash($email, $code)
@@ -330,21 +345,23 @@ final class SiteAuth
 
     /**
      * Mails a code to $email if it belongs to someone with a role here.
-     * Returns 'sent', 'wait' (too soon), or 'ignored' (no such person:
-     * the page says the same thing either way).
+     * Returns 'sent', 'wait' (too soon), 'failed' (not mailed), or
+     * 'ignored' (no such person). The page says the same thing for all of them.
      */
     public static function sendCode($email)
     {
         $e = self::normalEmail($email);
         if ($e === null || !isset(self::$cfg['people'][$e])) return 'ignored';
-        $now = self::now();
-        $rec = self::readCode($e);
-        $recent = array_values(array_filter($rec['sent'], function ($t) use ($now) { return $t > $now - 3600; }));
-        if (($recent && max($recent) > $now - self::RESEND_AFTER) || count($recent) >= self::CODES_PER_HOUR) return 'wait';
-
         $code = sprintf('%06d', random_int(0, 999999));
-        $recent[] = $now;
-        self::writeCode($e, ['hash' => self::codeHash($e, $code), 'exp' => $now + self::CODE_TTL, 'tries' => 0, 'sent' => $recent]);
+        $answer = self::withCode($e, function ($rec) use ($e, $code) {
+            $now = self::now();
+            $recent = array_values(array_filter($rec['sent'], function ($t) use ($now) { return $t > $now - 3600; }));
+            if (($recent && max($recent) > $now - self::RESEND_AFTER) || count($recent) >= self::CODES_PER_HOUR) return 'wait';
+            $recent[] = $now;
+            self::writeCode($e, ['hash' => self::codeHash($e, $code), 'exp' => $now + self::CODE_TTL, 'tries' => 0, 'sent' => $recent]);
+            return 'sent';
+        });
+        if ($answer !== 'sent') return $answer;
 
         $site = self::$cfg['site_name'];
         $subject = "$code is your sign-in code for $site";
@@ -353,7 +370,9 @@ final class SiteAuth
         $mailer = self::$cfg['mailer'];
         if ($mailer) return $mailer($e, $subject, $body) ? 'sent' : 'failed';
         $from = self::$cfg['mail_from'];
-        $headers = "From: " . self::mimeName($site) . " <$from>\r\nContent-Type: text/plain; charset=UTF-8\r\nAuto-Submitted: auto-generated";
+        // The web host adds no Message-ID, and Gmail refuses mail that has none.
+        $id = bin2hex(random_bytes(16)) . '@' . self::$cfg['domain'];
+        $headers = "From: " . self::mimeName($site) . " <$from>\r\nMessage-ID: <$id>\r\nContent-Type: text/plain; charset=UTF-8\r\nAuto-Submitted: auto-generated";
         return mail($e, self::mimeName($subject), $body, $headers) ? 'sent' : 'failed';
     }
 
@@ -368,17 +387,17 @@ final class SiteAuth
         $e = self::normalEmail($email);
         $code = preg_replace('/\D/', '', (string)$code);
         if ($e === null || strlen($code) !== 6 || !isset(self::$cfg['people'][$e])) return false;
-        $rec = self::readCode($e);
-        if (empty($rec['hash']) || $rec['exp'] < self::now() || $rec['tries'] >= self::CODE_TRIES) return false;
-        if (!hash_equals($rec['hash'], self::codeHash($e, $code))) {
-            $rec['tries']++;
+        $ok = self::withCode($e, function ($rec) use ($e, $code) {
+            if (empty($rec['hash']) || $rec['exp'] < self::now() || $rec['tries'] >= self::CODE_TRIES) return false;
+            $rec['tries']++;                            // counted before it is compared, so no guess goes uncounted
             self::writeCode($e, $rec);
-            return false;
-        }
-        unset($rec['hash']);                            // a code works once
-        self::writeCode($e, $rec);
-        self::startSession($e);
-        return true;
+            if (!hash_equals($rec['hash'], self::codeHash($e, $code))) return false;
+            unset($rec['hash']);                        // a code works once
+            self::writeCode($e, $rec);
+            return true;
+        });
+        if ($ok) self::startSession($e);
+        return $ok;
     }
 
     private static function startSession($email)
@@ -438,19 +457,26 @@ final class SiteAuth
                 $msg = 'That form expired. Please try again.';
             } elseif (isset($_POST['code'])) {
                 $email = (string)$_POST['email'];
-                if (self::verifyCode($email, $_POST['code'])) {
-                    header('Location: ' . $next, true, 303);
-                    exit;
-                }
                 $step = 'code';
-                $msg = "That code didn't work. Check the newest email, or ask for a new code.";
+                try {
+                    if (self::verifyCode($email, $_POST['code'])) {
+                        header('Location: ' . $next, true, 303);
+                        exit;
+                    }
+                    $msg = "That code didn't work. Check the newest email, or ask for a new code.";
+                } catch (SiteAuthError $e) {
+                    $msg = self::codesDown($e->getMessage());
+                }
             } else {
                 $email = (string)$_POST['email'];
-                $r = self::sendCode($email);
                 $step = 'code';
-                $msg = $r === 'wait' ? 'A code was sent a moment ago. Check your inbox, or wait a minute and ask again.'
-                     : ($r === 'failed' ? "The code couldn't be sent just now. Please try again in a few minutes."
-                     : 'If that address has access here, a six-digit code is on its way to it.');
+                // One answer for everyone: anything else would tell who has an account here.
+                $msg = 'If that address has access here, a six-digit code is on its way to it: at most one a minute and five an hour, and only the newest works.';
+                try {
+                    if (self::sendCode($email) === 'failed') error_log('siteauth: the mail with a sign-in code could not be sent');
+                } catch (SiteAuthError $e) {
+                    $msg = self::codesDown($e->getMessage());
+                }
             }
         }
 
@@ -487,6 +513,13 @@ final class SiteAuth
         }
         self::page($u ? 'Your sign-in' : 'Sign in', $who . ($msg ? '<p class="msg">' . self::h($msg) . '</p>' : '') . ($u ? $keys : $form)
             . '<script>' . self::passkeyJs($csrf, $next) . '</script>');
+    }
+
+    private static function codesDown($why)
+    {
+        error_log("siteauth: $why");
+        http_response_code(500);
+        return "Sign-in by code isn't working just now: something is wrong on this site's side. Please try again later.";
     }
 
     public static function handleLogout()
