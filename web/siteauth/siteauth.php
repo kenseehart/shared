@@ -507,7 +507,9 @@ final class SiteAuth
         $mailer = self::$cfg['mailer'];
         if ($mailer) return $mailer($e, $subject, $body) ? 'sent' : 'failed';
         $from = self::$cfg['mail_from'];
-        $headers = "From: " . self::mimeName($site) . " <$from>\r\nContent-Type: text/plain; charset=UTF-8\r\nAuto-Submitted: auto-generated";
+        // The web host adds no Message-ID, and Gmail refuses mail that has none.
+        $id = bin2hex(random_bytes(16)) . '@' . self::$cfg['domain'];
+        $headers = "From: " . self::mimeName($site) . " <$from>\r\nMessage-ID: <$id>\r\nContent-Type: text/plain; charset=UTF-8\r\nAuto-Submitted: auto-generated";
         return mail($e, self::mimeName($subject), $body, $headers) ? 'sent' : 'failed';
     }
 

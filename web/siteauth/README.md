@@ -162,6 +162,7 @@ php web/siteauth/tests/privileges_test.php      # also over HTTP, on php -S
 php web/siteauth/tests/emails_test.php          # several addresses, one account
 php web/siteauth/tests/sites_test.php           # which site uses and lists what
 php web/siteauth/tests/renew_test.php           # a visit starts the days again (session_renew)
+php web/siteauth/tests/mail_test.php            # the headers of the mail with a code
 php web/siteauth/tests/passkey_google_test.php
 ```
 
