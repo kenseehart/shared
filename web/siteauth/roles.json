@@ -19,7 +19,8 @@
   },
   "sites": {
     "agi.green": ["emorph", "member", "users.manage"],
-    "centerfortheholylight.org": ["music", "site.chat", "site.preview", "site.publish"]
+    "centerfortheholylight.org": ["music", "site.chat", "site.preview", "site.publish"],
+    "seehart.com": ["users.manage"]
   },
   "aliases": {
     "music user": "music",
