@@ -171,6 +171,9 @@ site/auth/passkey.php, google.php         handlePasskey() (JSON), handleGoogle()
 site/auth/.htaccess, lib/.htaccess        deny boot.php, config.php, lib/
 ```
 
+A new site keeps only its `auth/config.php`: the action `web/siteauth/install` puts all the rest there in
+its deploy (alonsoconcierge.com). The older sites have these few-line pages in their own repos.
+
 A gated page: `require .../auth/boot.php; SiteAuth::requirePrivilege('music');`.
 centerfortheholylight.org (in `kenseehart/daime`) is the first user; its
 deploy workflow checks this repo out at a pinned commit and copies the two

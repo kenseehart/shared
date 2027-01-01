@@ -1,0 +1,22 @@
+name: The shared sign-in, for a site's Deploy workflow
+description: >-
+  Puts the whole sign-in (../siteauth.php, roles.json, badge.js and the pages under auth/) into a site that holds only its
+  auth/config.php. Run it before site-deploy. Multi-site login (auth/central.php, multisite.php) is not in it.
+
+inputs:
+  site:
+    description: The site's folder in the repo
+    default: site
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SITE: ${{ inputs.site }}
+      run: |
+        set -euo pipefail
+        test -f "$SITE/auth/config.php" || { echo "::error::$SITE/auth/config.php is missing"; exit 1; }
+        cp -R "$GITHUB_ACTION_PATH/auth/." "$SITE/auth/"
+        cp "$GITHUB_ACTION_PATH/../siteauth.php" "$GITHUB_ACTION_PATH/../roles.json" "$SITE/auth/lib/"
+        cp "$GITHUB_ACTION_PATH/../badge.js" "$SITE/auth/"

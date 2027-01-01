@@ -5,6 +5,10 @@ target=$1 site=$2 live=$3
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 case "$target" in stage|live) ;; *) echo "::error::target is '$target', not stage or live"; exit 1 ;; esac
 case "$live" in true|false) ;; *) echo "::error::live is '$live', not true or false"; exit 1 ;; esac
+if [ "$target" = live ] && [ ! -f "$site/webdev/index.php" ]; then
+  echo "this version of the site, an older one, has no webdev/"
+  exit 0
+fi
 test -f "$site/webdev/index.php" || { echo "::error::$site/webdev/index.php is missing"; exit 1; }
 
 if [ "$target" = live ] && [ "$live" = false ]; then
@@ -21,3 +25,5 @@ if [ "$target" = stage ]; then
   cp "$here/composer.json" "$here/composer.lock" "$lib/"
   composer install --no-interaction --no-plugins --no-scripts --no-dev --no-progress --classmap-authoritative --working-dir "$lib"
 fi
+# The agent's page with this site's settings and its real sign-in, before any of it is uploaded
+[ "$target" = live ] || php "$here/install/check.php" "$site"

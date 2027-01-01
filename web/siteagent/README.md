@@ -67,6 +67,7 @@ With a test site (seehart.com, alonsoconcierge.com), the site holds its settings
 ```
 site/webdev/index.php        auth/boot.php, lib/SiteAgentSite.php, SiteAgentSite::handle([...settings...])
 .github/workflows/deploy.yml uses: kenseehart/shared/web/siteagent/install@<commit>, which fills webdev/lib/
+                             and tries the page with the site's own settings (after the sign-in is in place)
 ```
 
 and its line in `web/siteauth/roles.json` lists `site.chat`, `site.preview` and `site.publish`. Without one
