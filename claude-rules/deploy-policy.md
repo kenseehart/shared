@@ -16,6 +16,8 @@ Every site deploys to A2 through the shared action in kenseehart/shared `web/sit
 - **Live:** only a release. Run the site's Deploy workflow with mode `release`: it tags main's newest
   stage-passed commit `deploy-YYYYMMDD-HHMM` (UTC) and deploys it. Claude sessions may release (Ken,
   2026-12-13). Mode `preview` shows what a release would change, changing nothing.
+- **Edits made on the site** (`web/siteagent`; seehart.com, alonsoconcierge.com) are commits on main like any other.
+  Where Ken has opened it, the agent's Publish button puts those files alone live, as a `deploy-*` tag beside main.
 - **Rollback:** mode `rollback` with an older `deploy-*` tag. It puts back the site's files only, not
   data outside the docroot (sign-in state, the church site's hymn data).
 - Never move or delete a `deploy-*` tag. No dev, stage or deploy branches.

@@ -48,7 +48,7 @@ check($listed() === ['emorph', 'member', 'users.manage'], 'agi.green lists eMorp
 $boot('centerfortheholylight.org', ['singer@example.org' => 'music'], 'ken@example.org');
 check($listed() === ['music', 'site.chat', 'site.preview', 'site.publish'], 'the church site lists music and the web agent: no eMorph, no member');
 $boot('seehart.com', [], 'ken@example.org');
-check($listed() === ['users.manage'], 'seehart.com lists who holds which role, for its admin page');
+check($listed() === ['site.chat', 'site.preview', 'site.publish', 'users.manage'], 'seehart.com lists the web agent, and who holds which role for its admin page');
 $boot('agi.green', ['tester@example.org' => 'emorph'], 'tester@example.org');
 check($listed() === ['emorph'] && SiteAuth::can('emorph') && !SiteAuth::can('member'), 'a tester sees and holds only theirs');
 

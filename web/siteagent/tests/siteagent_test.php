@@ -89,6 +89,17 @@ class FakeRepo {
             $this->messages[$id] = $body;
             return [201, ['sha' => $id]];
         }
+        if ($method === 'POST' && $path === '/git/refs') {
+            if (isset($this->tags[$body['ref']])) return [422, null];
+            $this->tags[$body['ref']] = $body['sha'];
+            return [201, []];
+        }
+        if ($method === 'GET' && preg_match('#^/git/matching-refs/(tags/.+)$#', $path, $m)) {
+            $out = [];
+            foreach ($this->tags as $ref => $sha) if (strpos($ref, "refs/$m[1]") === 0) $out[] = ['ref' => $ref, 'object' => ['type' => 'tag', 'sha' => "note-$sha"]];
+            return [200, $out];
+        }
+        if ($method === 'GET' && preg_match('#^/git/tags/note-(\w+)$#', $path, $m)) return [200, ['object' => ['type' => 'commit', 'sha' => $m[1]]]];
         if ($method === 'PATCH' && $path === '/git/refs/heads/main') {
             $this->head = $body['sha'];
             $this->files = $this->commits[$body['sha']];
@@ -102,6 +113,7 @@ class FakeRepo {
         throw new Exception("GitHub has no blob $sha");
     }
     public $pending = [];
+    public $tags = [];
     public $messages = [];
     // Someone else pushes a change.
     function push($path, $text) {
@@ -128,11 +140,11 @@ function agent($repo, array $replies, &$sent, $email = 'ken@example.org', $state
     $stack = HandlerStack::create(new MockHandler($replies));
     $stack->push(Middleware::history($sent));
     $client = new Anthropic\Client(apiKey: 'test', requestOptions: ['transporter' => new GuzzleHttp\Client(['handler' => $stack])]);
-    return new SiteAgent([
+    return new SiteAgent($more + [
         'site_name' => 'Test Church', 'domain' => 'example.org', 'repo' => 'owner/repo', 'site_dir' => 'church.org/site',
         'email' => $email, 'state_dir' => $dir, 'secrets' => ['anthropic_api_key' => 'k', 'github_token' => 't'],
         'client' => $client, 'github' => $repo,
-    ] + $more);
+    ]);
 }
 function run(SiteAgent $a, $max = 10) { for ($i = 0; $i < $max; $i++) { $v = $a->step(); if ($v['done']) return $v; } return $v; }
 
@@ -317,6 +329,98 @@ $near = agent($repo, [], $sent, 'ken@example.org', $dir, ['month_usd' => 0.4]);
 $near->send('More');
 check(strpos(json_encode(run($near)), 'used up') !== false && $near->ledger()['usd'] === $l['usd'], 'nor a call that could pass it');
 check(agent($repo, [], $sent, 'ken@example.org', $dir)->ledger() === $l, 'without a limit it is counted too');
+
+// ---- A site with a test site: Publish sends what was changed here, and nothing else, to the live one.
+$S = 'church.org/site/';
+$repo = new FakeRepo(["{$S}index.html" => 'one <link href="style.css?v=1">', "{$S}terry.html" => 'terry', "{$S}style.css" => 'v1', "{$S}x.php" => 'old code']);
+$built = ['stage' => 'c0', 'live' => 'c0'];
+$clock = gmmktime(12, 0, 0, 1, 2, 2027);
+$dir = sys_get_temp_dir() . '/siteagent-test-' . bin2hex(random_bytes(4));
+$two = function ($open = true) use (&$built, &$clock) {
+    return ['domain' => 'stage.example.org', 'deployed' => function () use (&$built) { return $built['stage']; }, 'now' => function () use (&$clock) { return $clock; },
+            'live' => ['domain' => 'example.org', 'commit' => function () use (&$built) { return $built['live']; }, 'open' => $open, 'why' => 'Not before Ken says so.'], 'off_limits' => 'the sign-in', 'people' => 'Terry'];
+};
+$say = function ($what, array $edits, $open = true) use (&$repo, &$sent, $dir, $two, &$built) {
+    $calls = [];
+    foreach ($edits as $i => $e) $calls[] = $e === null ? null : (isset($e['command']) ? edit("r$i", $e) : ['type' => 'tool_use', 'id' => "r$i", 'name' => 'delete_file', 'input' => $e]);
+    $a = agent($repo, [reply('tool_use', $calls), reply('end_turn', [['type' => 'text', 'text' => 'Done.']])], $sent, 'terry@example.org', $dir, $two($open) + []);
+    $a->send($what);
+    $v = run($a);
+    $built['stage'] = $repo->head;
+    return $v;
+};
+$look = function ($open = true) use (&$repo, &$sent, $dir, $two) { return agent($repo, [], $sent, 'ken@example.org', $dir, $two($open)); };      // each request of the page is a new one
+$no = function ($fn, $why, $what) use (&$repo) {
+    $tags = count($repo->tags);
+    try { $fn(); check(false, $what); } catch (SiteAgentError $x) { check(strpos($x->getMessage(), $why) !== false && count($repo->tags) === $tags, $what . ' (' . $x->getMessage() . ')'); }
+};
+$put = function ($path, $old, $new) { return ['command' => 'str_replace', 'path' => $path, 'old_str' => $old, 'new_str' => $new]; };
+
+check($look()->waiting()['files'] === [] && $look()->waiting()['blocked'] === null, 'nothing waits before anything was changed');
+$p = $look()->systemPrompt();
+check(strpos($p, 'https://stage.example.org') !== false && strpos($p, 'stays as it is until someone presses Publish') !== false && strpos($p, 'goes live') === false && strpos($p, 'church') === false && strpos($p, 'hinarios player') === false, 'Claude is told of the test site, and nothing of a church');
+$repo->push("{$S}x.php", 'new code, not released');
+$v = $say('Two', [$put('/index.html', 'one', 'two')]);
+check(strpos(end($v['log'])['text'], 'for the test site') !== false && $repo->tags === [], 'a change goes to the test site only, and says so');
+$w = $look()->waiting();
+check(array_keys($w['files']) === ['index.html'] && count($w['changes']) === 1 && $w['blocked'] === null && $w['sent'] === null, 'it waits for Publish');
+$no(function () use ($look, $w) { $look(false)->release($w['stage']); }, 'Not before Ken', 'nobody can publish before it is open');
+$no(function () use ($look) { $look()->release('c0'); }, 'has changed since', 'what was not looked at is not published');
+$look()->release($w['stage']);
+$tag = 'refs/tags/deploy-20270102-1200';
+$r = $repo->commits[$repo->tags[$tag]];
+check($r["{$S}index.html"] === $repo->files["{$S}index.html"] && $r["{$S}x.php"] === 'old code', 'the release is the live site with that file, without the code that is not released');
+$m = $repo->messages[$repo->tags[$tag]];
+check($m['parents'] === ['c0'] && preg_match('/^Published-From: ' . $w['stage'] . '$/m', $m['message']) === 1 && strpos($m['message'], 'ken@example.org') !== false, 'on top of what is live, saying which version of the test site it is from, and who pressed it');
+check($look()->waiting()['sent'] === ['at' => $clock, 'late' => false], 'it is on its way');
+$no(function () use ($look, $w) { $look()->release($w['stage']); }, 'still on its way', 'not twice');
+$clock += 1300;
+check($look()->waiting()['sent']['late'] === true, 'after 20 minutes it is late');
+$built['live'] = $repo->tags[$tag];
+$w = $look()->waiting();
+check($w['files'] === [] && $w['sent'] === null && $w['changes'] === [], 'once it is live nothing waits');
+
+// undone before it was published: nothing to publish
+$say('Three', [$put('/index.html', 'two', 'three')]);
+$look()->undo($look()->changes()[0]['commit']);
+check(count($look()->waiting()['files']) === 1, 'the undo is not on the test site yet');
+$built['stage'] = $repo->head;
+check($look()->waiting()['files'] === [], 'undone: nothing waits');
+
+// several changes of one file, a new page, a deleted one and a picture
+$say('Four', [$put('/index.html', 'two', 'four'), ['command' => 'create', 'path' => '/new.html', 'file_text' => '<a href="/">home</a> <a href="index.html#x">x</a> <a href="https://a.b/c.css">y</a> <img src="/missing.png">']]);
+$say('Five', [$put('/index.html', 'four', 'five'), ['path' => '/terry.html']]);
+$w = $look()->waiting();
+check(array_keys($w['files']) === ['index.html', 'new.html', 'terry.html'] && $w['files']['terry.html'] === null && count($w['changes']) === 2, 'changes add up');
+$repo->tags['refs/tags/deploy-' . gmdate('Ymd-Hi', $clock - 60)] = $repo->head;
+$no(function () use ($look, $w) { $look()->release($w['stage']); }, 'Another release', 'not while another release is on its way');
+$clock += 1300;
+$look()->release($w['stage']);
+$r = $repo->commits[end($repo->tags)];
+check(strpos($r["{$S}index.html"], 'five') === 0 && !isset($r["{$S}terry.html"]) && isset($r["{$S}new.html"]) && $r["{$S}x.php"] === 'old code', 'and go live together');
+$built['live'] = end($repo->tags);
+
+// someone else's work on the same file, or that the page needs
+$repo->push("{$S}index.html", str_replace('five', 'FIVE', $repo->files["{$S}index.html"]));
+$say('Six', [$put('/index.html', 'FIVE', 'six')]);
+$w = $look()->waiting();
+check(strpos($w['blocked'], "/index.html also has changes") === 0, 'a file that someone else changed too is not published');
+$no(function () use ($look, $w) { $look()->release($w['stage']); }, 'also has changes', 'nor by asking for it');
+$built['live'] = $repo->head;                       // released by its owner
+check($look()->waiting()['files'] === [], 'until the owner releases it');
+$clock += 1300;
+$repo->push("{$S}style.css", 'v2');
+$say('Seven', [$put('/index.html', 'six', 'seven')]);
+$no(function () use ($look) { $look()->release($look()->waiting()['stage']); }, 'style.css, and example.org has an older one', 'nor a page whose style is not live yet');
+$say('Eight', [['command' => 'create', 'path' => '/style.css', 'file_text' => 'v3']]);
+check(strpos($look()->waiting()['blocked'], '/style.css also has') === 0, 'a style changed by both waits for the owner');
+$built['live'] = null;
+check(strpos($look()->waiting()['blocked'], "doesn't say which version") !== false && count($look()->waiting()['changes']) === count($look()->changes()), 'a live site that does not say what it is: nothing is published, and nothing is called live');
+$no(function () use ($look) { $look()->release('x'); }, "doesn't say", 'nor by asking for it');
+try { agent($repo, [], $sent, 'a@b.c', $dir)->waiting(); check(false, 'no test site'); } catch (SiteAgentError $x) { check(true, 'a site without a test site has no second step'); }
+
+// The church site's words are as they were (Ken, 2027-01-01: this must not change it).
+check(hash('sha256', agent($repo, [], $sent, 'a@b.c', $dir)->systemPrompt()) === '3daceb1e68144a0b1bfb20a8ae6407b87c11a89354960218949729a37bd6d5aa', 'without live, Claude is told exactly what it was told before');
 
 echo $failures ? "\n$failures failed\n" : "\nall passed\n";
 exit($failures ? 1 : 0);

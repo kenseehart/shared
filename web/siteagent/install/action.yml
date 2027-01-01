@@ -1,0 +1,26 @@
+name: The website agent, for a site's Deploy workflow
+description: >-
+  Puts the agent (../SiteAgentSite.php and what it needs) into the site's webdev/lib/ on the test site, with the commit that
+  the site is built from. Run it after site-deploy's plan and before site-deploy. A live deploy leaves webdev/ out until
+  `live` is 'true'; then live gets only what leads to the test site and says which commit it is.
+
+inputs:
+  target:
+    description: stage or live (the plan step's output)
+    required: true
+  site:
+    description: The site's folder in the repo
+    default: site
+  live:
+    description: "'true' once the agent may be known on the live site (Publish needs it)"
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        SITE: ${{ inputs.site }}
+        LIVE: ${{ inputs.live }}
+      run: bash "$GITHUB_ACTION_PATH/install.sh" "$TARGET" "$SITE" "$LIVE"

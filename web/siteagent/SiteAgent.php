@@ -5,6 +5,10 @@
 // edits the site's files in its GitHub repo. Each finished turn becomes one
 // commit on the site's branch, and the site's own deploy puts it live.
 //
+// On a site whose branch only reaches a test site (the deploy policy: main ->
+// stage.<domain>), the config's `live` adds the second step: release() sends
+// what was changed here, and nothing else from the branch, to the live site.
+//
 // The page drives the loop one model call per request (step()), so no single
 // request runs long on shared hosting. The conversation and the turn's
 // uncommitted edits are kept in a JSON file per person, outside the web root.
@@ -29,6 +33,8 @@ final class SiteAgent
     const MAX_IMAGE_BYTES = 3000000;
     const MAX_IMAGES = 8;            // attached to one request
     const MAX_TOKENS = 16000;
+    const RELEASE_SECONDS = 1200;    // a release that isn't live by then needs someone to look
+    const FROM_STAGE = 'Published-From';     // site-deploy's content_release() reads this line of a release's commit
     // USD per million tokens (Anthropic's list, 2026-12); a model that isn't listed (a refusal's fallback) counts as the dearest here
     const PRICES = ['claude-opus-5-5' => ['in' => 4.0, 'out' => 20.0, 'write' => 5.0, 'read' => 0.20], '' => ['in' => 5.0, 'out' => 25.0, 'write' => 6.25, 'read' => 0.50]];
     const TEXT_EXT = ['html', 'htm', 'css', 'js', 'mjs', 'svg', 'txt', 'md', 'json', 'xml', 'webmanifest', 'csv'];
@@ -38,6 +44,7 @@ final class SiteAgent
     private $file;
     private $client;
     private $tree = null;
+    private $trees = [];
 
     /**
      * $cfg: site_name, domain, repo ("owner/name"), site_dir (the site's folder
@@ -46,7 +53,10 @@ final class SiteAgent
      * touch), notes (more about this site, for the system prompt), month_usd
      * (what everybody together may spend a month; no limit when absent), deployed
      * (callable: ?string, the commit the live site was built from; without it
-     * nothing is said of what is live), model, effort, client (an Anthropic\Client), github (callable
+     * nothing is said of what is live), live (for a site whose branch deploys a test site, which is then what
+     * `deployed` tells of: domain, commit (callable: ?string, the commit the live site was built from), open (may
+     * release() be used yet), why (what to say while it may not), ask (who helps when it can't be done here: "Ken")), off_limits and people (words of the system
+     * prompt), model, effort, client (an Anthropic\Client), github (callable
      * fn(string $method, string $path, ?array $body): array{int, mixed}), now.
      */
     public function __construct(array $cfg)
@@ -63,11 +73,18 @@ final class SiteAgent
             'notes' => '',
             'month_usd' => null,
             'deployed' => null,
+            'live' => null,
+            'off_limits' => 'the sign-in, the hinarios player or this assistant',
+            'people' => 'the church or its people',
         ];
         foreach (['site_name', 'domain', 'repo', 'site_dir', 'email', 'state_dir'] as $k) {
             if (empty($cfg[$k])) throw new SiteAgentError("SiteAgent config needs $k");
         }
         $cfg['site_dir'] = trim($cfg['site_dir'], '/');
+        if ($cfg['live'] !== null) {
+            if (empty($cfg['live']['domain']) || empty($cfg['live']['commit']) || !$cfg['deployed']) throw new SiteAgentError('SiteAgent config: live needs domain, commit and deployed');
+            $cfg['live'] += ['open' => false, 'why' => 'Publishing is not open yet.', 'ask' => "the site's owner"];
+        }
         if ($cfg['notes'] !== '') $cfg['notes'] = rtrim($cfg['notes']) . "\n";
         if ($cfg['secrets'] === null) {
             $cfg['secrets'] = [];
@@ -217,23 +234,33 @@ final class SiteAgent
     {
         $c = $this->cfg;
         $off = implode(', ', array_map(function ($p) { return "/$p/"; }, $c['protected']));
+        $publishing = $c['live'] === null ? <<<TXT
+"/style.css", and "/" lists every file. When you finish your answer, every change you made in
+this turn is published together: it is saved to the site's repository and goes live
+automatically within a few minutes. There is no separate draft or publish step.
+TXT
+            : <<<TXT
+"/style.css", and "/" lists every file. When you finish your answer, every change you made in
+this turn is saved together, and shows on the test site, https://{$c['domain']}, within a few
+minutes. The public site, https://{$c['live']['domain']}, stays as it is until someone presses Publish
+on this page, which puts all the changes made here on it. You can't press it, so never say that
+a change is live or published.
+TXT;
         return <<<TXT
 You are the web developer's assistant for {$c['site_name']} (https://{$c['domain']}).
 The person chatting with you holds the webdev role on this site and asks for changes in plain words.
 
 How the site works: plain HTML, CSS and a little JavaScript, no build step. The editor tool
 reads and changes its files; paths start at the site's root, for example "/index.html" or
-"/style.css", and "/" lists every file. When you finish your answer, every change you made in
-this turn is published together: it is saved to the site's repository and goes live
-automatically within a few minutes. There is no separate draft or publish step.
+$publishing
 
-You cannot change the sign-in, the hinarios player or this assistant ($off), PHP files or
+You cannot change {$c['off_limits']} ($off), PHP files or
 .htaccess files, and you can only edit text files. If a request needs one of those, say so.
 
 When you change the site:
 - Read the files you are about to change first, and keep the site's look, structure and voice.
 - Make it work on a phone as well as a computer.
-- Never invent facts about the church or its people: names, dates, times, addresses, beliefs,
+- Never invent facts about {$c['people']}: names, dates, times, addresses, beliefs,
   quotes. If you need one, ask.
 - Do not add trackers, analytics, third-party scripts or embeds, or forms that send data
   anywhere, unless the person asks for exactly that.
@@ -562,9 +589,7 @@ TXT;
         if (!isset($this->tree[$rel])) return null;
         $t = $this->tree[$rel];
         if ($t['size'] > self::MAX_FILE_BYTES) throw new SiteAgentError("/$rel is too large to edit here.");
-        list($st, $blob) = $this->gh('GET', "/git/blobs/{$t['sha']}", null);
-        if ($st !== 200) throw new SiteAgentError("Couldn't read /$rel from the repository (HTTP $st).");
-        $text = base64_decode(str_replace("\n", '', $blob['content']));
+        $text = $this->blob($rel, $t['sha']);
         if ($text === false || strpos($text, "\0") !== false || !mb_check_encoding($text, 'UTF-8')) {
             throw new SiteAgentError("/$rel is not a text file.");
         }
@@ -626,6 +651,14 @@ TXT;
         list($st, $ref) = $this->gh('GET', '/git/ref/heads/' . $this->cfg['branch'], null);
         if ($st !== 200) throw new SiteAgentError("Couldn't read the site's repository (HTTP $st). The GitHub token may lack access.");
         return $ref['object']['sha'];
+    }
+
+    /** What a blob holds; $rel is for the message. */
+    private function blob($rel, $sha)
+    {
+        list($st, $blob) = $this->gh('GET', "/git/blobs/$sha", null);
+        if ($st !== 200) throw new SiteAgentError("Couldn't read /$rel from the repository (HTTP $st).");
+        return base64_decode(str_replace("\n", '', $blob['content']));
     }
 
     /** rel path => [sha, size] for the site folder at a commit. */
@@ -750,6 +783,179 @@ TXT;
         }, array_reverse(array_slice($d, -$n)));
     }
 
+    // ------------------------------------------------------------------
+    // From the test site to the live one (the config's `live`)
+
+    /**
+     * What Publish would put on the live site: every file changed here that isn't there yet, as it is on the test site.
+     *   stage, live   the commits the two sites were built from
+     *   files         rel path => its blob on the test site (null: deleted there)
+     *   changes       the commits of the changes in them
+     *   blocked       why it can't be done now, or null
+     *   sent          ['at', 'late'] while a release is on its way, or null
+     * A file goes only when every step from the live version to the test one was made here. So nothing that someone else
+     * has on the test site goes along, and what goes live is byte for byte what the test site shows.
+     */
+    public function waiting()
+    {
+        $site = $this->cfg['live'];
+        if ($site === null) throw new SiteAgentError('This site has no test site.');
+        $w = ['stage' => call_user_func($this->cfg['deployed']), 'live' => call_user_func($site['commit']), 'files' => [], 'changes' => [], 'blocked' => null, 'sent' => null];
+        $changes = $this->shared('changes', []);
+        if (!$changes) return $w;
+        if (!$w['stage'] || !$w['live']) {
+            $w['blocked'] = ($w['stage'] ? $site['domain'] : 'The test site') . " doesn't say which version it is, so nothing can be published yet. Tell {$site['ask']}.";
+            $w['changes'] = array_column($changes, 'commit');
+            return $w;
+        }
+        $stage = $this->treeOf($w['stage']);
+        $live = $this->treeOf($w['live']);
+        $touched = [];
+        foreach (array_reverse($changes) as $c) foreach ($c['files'] as $rel => $f) $touched[$rel][] = $f + ['commit' => $c['commit']];     // newest first
+        $foreign = [];
+        foreach ($touched as $rel => $steps) {
+            $to = $stage[$rel]['sha'] ?? null;
+            $from = $live[$rel]['sha'] ?? null;
+            if ($to === $from) continue;
+            // from the test site's version back: the newest steps may not be on it yet
+            $first = array_search($to, array_column($steps, 'after'), true);
+            $at = $to;
+            foreach (array_slice($steps, (int)$first) as $f) {
+                if ($at === $from || $f['after'] === $from) break;      // that one is live, and what came before it
+                $w['changes'][$f['commit']] = true;
+                if ($f['after'] === $at) $at = $f['before'];
+            }
+            $w['files'][$rel] = $to;
+            if ($at !== $from) $foreign[] = "/$rel";
+        }
+        $w['changes'] = array_keys($w['changes']);
+        ksort($w['files']);
+        if (!$w['files']) return $w;
+        if ($foreign) {
+            $w['blocked'] = implode(', ', $foreign) . (count($foreign) > 1 ? ' also have' : ' also has') . " changes on the test site that weren't made on this page, and Publish sends only what was. Ask {$site['ask']} to release those first.";
+        }
+        $last = $this->shared('releases', []);
+        $last = end($last);
+        if ($last && $last['base'] === $w['live']) $w['sent'] = ['at' => $last['at'], 'late' => $this->now() - $last['at'] > self::RELEASE_SECONDS];
+        return $w;
+    }
+
+    /** Puts what waits on the live site, if the test site is still the one the person looked at ($stage). Returns the view. */
+    public function release($stage)
+    {
+        $site = $this->cfg['live'];
+        if ($site === null) throw new SiteAgentError('This site has no test site.');
+        if (!$this->ready()) throw new SiteAgentError('The agent is not set up yet.');
+        if (!$site['open']) throw new SiteAgentError($site['why']);
+        $this->withLock(function () use ($stage, $site) {
+            $this->load();
+            if ($this->state['pending'] && !$this->stale()) throw new SiteAgentError('Still working on the last request.');
+            $lock = fopen(rtrim($this->cfg['state_dir'], '/') . '/release.lock', 'c');      // one at a time, of everybody's
+            if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) throw new SiteAgentError('Someone is publishing at this moment.');
+            try {
+                $w = $this->waiting();
+                if ($w['blocked'] !== null) throw new SiteAgentError($w['blocked']);
+                if (!$w['files']) throw new SiteAgentError("Nothing waits: {$site['domain']} has every change already.");
+                if ($w['sent'] && !$w['sent']['late']) throw new SiteAgentError('The last publish is still on its way.');
+                if ($w['stage'] !== $stage) throw new SiteAgentError('The test site has changed since you opened this page. Look at it again, then publish.');
+                $this->nothingOnItsWay($w['live']);
+                $this->nothingMissing($w);
+                $tag = $this->tagRelease($w);
+            } finally {
+                fclose($lock);
+            }
+            $this->state['log'][] = ['role' => 'note', 'text' => 'Sent to ' . $site['domain'] . ': /' . implode(', /', array_keys($w['files'])) . '. It shows there in a few minutes.', 'at' => $this->now(), 'release' => $tag];
+            $this->save();
+        });
+        return $this->view();
+    }
+
+    /** One commit on top of what is live, with the waiting files as the test site has them, and the deploy-* tag that deploys it. Returns the tag. */
+    private function tagRelease(array $w)
+    {
+        list($st, $c) = $this->gh('GET', "/git/commits/{$w['live']}", null);
+        if ($st !== 200) throw new SiteAgentError("Couldn't read the repository (HTTP $st).");
+        $tree = [];
+        foreach ($w['files'] as $rel => $sha) $tree[] = ['path' => $this->cfg['site_dir'] . '/' . $rel, 'mode' => '100644', 'type' => 'blob', 'sha' => $sha];
+        list($st, $t) = $this->gh('POST', '/git/trees', ['base_tree' => $c['tree']['sha'], 'tree' => $tree]);
+        if ($st !== 201) throw new SiteAgentError("Couldn't put the release together (HTTP $st). The GitHub token may lack write access.");
+        $list = implode("\n", array_map(function ($r) use ($w) { return ($w['files'][$r] === null ? '- deleted ' : '- ') . $r; }, array_keys($w['files'])));
+        list($st, $new) = $this->gh('POST', '/git/commits', [
+            'message' => 'Webdev agent: publish ' . count($w['files']) . ' file' . (count($w['files']) > 1 ? 's' : '') . " from the test site\n\nPublished by {$this->cfg['email']} in the {$this->cfg['site_name']} webdev agent.\n\n$list\n\n"
+                . self::FROM_STAGE . ": {$w['stage']}",
+            'tree' => $t['sha'],
+            'parents' => [$w['live']],
+            'author' => ['name' => 'Webdev agent', 'email' => $this->cfg['email']],
+        ]);
+        if ($st !== 201) throw new SiteAgentError("Couldn't put the release together (HTTP $st).");
+        $tag = 'deploy-' . gmdate('Ymd-Hi', $this->now());
+        list($st, $_) = $this->gh('POST', '/git/refs', ['ref' => "refs/tags/$tag", 'sha' => $new['sha']]);
+        if ($st !== 201) throw new SiteAgentError($st === 422 ? 'Another release started this minute. Try again in a minute.' : "GitHub didn't take the release (HTTP $st), so nothing was published.");
+        $this->shared('releases', [], function ($d) use ($new, $tag, $w) {
+            $d[] = ['commit' => $new['sha'], 'tag' => $tag, 'base' => $w['live'], 'stage' => $w['stage'], 'by' => $this->cfg['email'], 'at' => $this->now(), 'files' => array_keys($w['files'])];
+            return array_slice($d, -200);
+        });
+        return $tag;
+    }
+
+    /** A release that started a moment ago isn't live yet, and one built on what is live now would take it back. */
+    private function nothingOnItsWay($live)
+    {
+        $from = $this->now() - self::RELEASE_SECONDS;
+        $newest = '';
+        foreach (array_unique([gmdate('Ymd', $from), gmdate('Ymd', $this->now())]) as $day) {
+            list($st, $refs) = $this->gh('GET', "/git/matching-refs/tags/deploy-$day", null);
+            if ($st !== 200) throw new SiteAgentError("Couldn't ask GitHub about other releases (HTTP $st).");
+            foreach ($refs as $r) {
+                $tag = substr($r['ref'], strlen('refs/tags/'));
+                if ($tag <= $newest || $tag < 'deploy-' . gmdate('Ymd-Hi', $from)) continue;
+                $newest = $tag;
+                $object = $r['object'];
+            }
+        }
+        if ($newest === '') return;
+        if ($object['type'] === 'tag') {
+            list($st, $t) = $this->gh('GET', "/git/tags/{$object['sha']}", null);
+            if ($st !== 200) throw new SiteAgentError("Couldn't ask GitHub about other releases (HTTP $st).");
+            $object = $t['object'];
+        }
+        if ($object['sha'] !== $live) throw new SiteAgentError('Another release of the site is on its way. Try again in some minutes.');
+    }
+
+    /** A page that loads or links a file of this site which the live site lacks, or a style or script that is another one there, would look different. */
+    private function nothingMissing(array $w)
+    {
+        $stage = $this->treeOf($w['stage']);
+        $there = $this->treeOf($w['live']);
+        foreach ($w['files'] as $rel => $sha) {
+            if ($sha === null) unset($there[$rel]);
+            else $there[$rel] = $stage[$rel];
+        }
+        foreach ($w['files'] as $rel => $sha) {
+            if ($sha === null || !in_array(strtolower(pathinfo($rel, PATHINFO_EXTENSION)), ['html', 'htm', 'css'], true)) continue;
+            $text = $this->blob($rel, $sha);
+            preg_match_all('/\b(?:href|src|poster)\s*=\s*["\']([^"\']+)["\']|url\(\s*["\']?([^"\')]+)["\']?\s*\)/i', $text, $m);
+            foreach (array_filter(array_merge($m[1], $m[2])) as $url) {
+                $path = preg_replace('/[?#].*$/s', '', html_entity_decode($url, ENT_QUOTES));
+                if ($path === '' || preg_match('#^([a-z][a-z0-9+.-]*:|//)#i', $path)) continue;
+                $parts = $path[0] === '/' ? [] : array_slice(explode('/', $rel), 0, -1);
+                foreach (explode('/', rawurldecode($path)) as $seg) {
+                    if ($seg === '..') array_pop($parts);
+                    elseif ($seg !== '' && $seg !== '.') $parts[] = $seg;
+                }
+                $to = implode('/', $parts);
+                foreach ([$to, ltrim("$to/index.html", '/')] as $file) {
+                    if (!isset($stage[$file]) || ($there[$file]['sha'] ?? null) === $stage[$file]['sha']) continue;
+                    if (isset($there[$file]) && !preg_match('/\.(css|m?js)$/i', $file)) continue;
+                    throw new SiteAgentError("/$rel uses /$file, and {$this->cfg['live']['domain']} " . (isset($there[$file]) ? 'has an older one.' : "doesn't have it yet.") . " It wasn't changed on this page, so ask {$this->cfg['live']['ask']} to release it first.");
+                }
+            }
+        }
+    }
+
+    /** siteTree() of a commit, once per request: a commit never changes. */
+    private function treeOf($commit) { return $this->trees[$commit] = $this->trees[$commit] ?? $this->siteTree($commit); }
+
     /** Puts the files of a published change back as they were, as one more change (which can be undone too). */
     public function undo($commit)
     {
@@ -791,7 +997,8 @@ TXT;
             try {
                 $sha = $this->commit();
                 $names = array_map(function ($r) { return "/$r"; }, array_keys($this->state['draft']));
-                $this->state['log'][] = ['role' => 'note', 'text' => 'Published ' . implode(', ', $names) . '. It shows on the site once it is live, below under Published changes.', 'at' => $this->now(), 'commit' => $sha];
+                $this->state['log'][] = ['role' => 'note', 'text' => $this->cfg['live'] === null ? 'Published ' . implode(', ', $names) . '. It shows on the site once it is live, below under Published changes.'
+                    : 'Changed ' . implode(', ', $names) . " for the test site. It shows there in a few minutes; {$this->cfg['live']['domain']} stays as it is until you publish.", 'at' => $this->now(), 'commit' => $sha];
             } catch (SiteAgentError $e) {
                 $this->note($e->getMessage());
             }

@@ -24,6 +24,9 @@ inputs:
   allow-mass-delete:
     description: "'true' allows deleting more than a quarter of the server's files"
     default: 'false'
+  content-releases:
+    description: "'true' lets what the site's agent published (web/siteagent) go live too, not only releases of main"
+    default: 'false'
   ssh-private-key:
     description: >-
       The target's key: secrets.SSH_PRIVATE_KEY for live, secrets.STAGE_SSH_PRIVATE_KEY for stage
@@ -93,6 +96,7 @@ runs:
         PREVIEW: ${{ inputs.preview }}
         RELEASE: ${{ inputs.release }}
         MASS: ${{ inputs.allow-mass-delete }}
+        CONTENT_RELEASES: ${{ inputs.content-releases }}
         PY: ${{ steps.py.outputs.python-path }}
       run: |
         export SSH_KEY_FILE="$HOME/.ssh/site_deploy_key"
@@ -101,4 +105,5 @@ runs:
           var=${pair%%:*}; flag=${pair#*:}
           case "${!var}" in true) flags+=("$flag") ;; false|'') ;; *) echo "::error::$var is '${!var}', not true or false"; exit 1 ;; esac
         done
+        case "$CONTENT_RELEASES" in true|false) ;; *) echo "::error::content-releases is '$CONTENT_RELEASES', not true or false"; exit 1 ;; esac
         "$PY" -I "$GITHUB_ACTION_PATH/site_deploy.py" "$MANIFEST" "${flags[@]}"

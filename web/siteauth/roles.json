@@ -23,7 +23,8 @@
   "sites": {
     "agi.green": ["emorph", "member", "users.manage"],
     "centerfortheholylight.org": ["music", "site.chat", "site.preview", "site.publish"],
-    "seehart.com": ["users.manage"],
+    "seehart.com": ["site.chat", "site.preview", "site.publish", "users.manage"],
+    "alonsoconcierge.com": ["site.chat", "site.preview", "site.publish", "users.manage"],
     "id.agi.green": ["multisite"]
   },
   "aliases": {

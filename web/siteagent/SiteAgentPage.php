@@ -10,6 +10,7 @@
 //   POST /webdev/?api=nopictures  takes those back
 //   GET  /webdev/?api=changes     what was published, by everybody, and whether it is live
 //   POST /webdev/?api=undo        {"commit": "..."}: puts a published change back
+//   POST /webdev/?api=release     {"stage": "..."}: on a site with a test site, puts what waits there on the live one
 //
 // POSTs must carry the header X-SiteAgent: 1 (a cross-site form can't send it),
 // and the session cookie is SameSite=Lax.
@@ -20,7 +21,7 @@ final class SiteAgentPage
 
     /**
      * $cfg: SiteAgent's config without email, and for the page itself (all optional): home ([address, label] of the
-     * page it belongs to), setup (the address where its keys are set, for someone who may), warning (a line to show on top).
+     * page it belongs to), example (what to ask for, shown in an empty chat), setup (the address where its keys are set, for someone who may), warning (a line to show on top).
      */
     public static function handle(array $cfg)
     {
@@ -38,6 +39,7 @@ final class SiteAgentPage
                 $out = $agent->view();
             } elseif ($api === 'changes') {
                 $out = ['changes' => $agent->changes(), 'now' => time()];
+                if (!empty($cfg['live'])) $out['waiting'] = $agent->waiting();
             } else {
                 if ($_SERVER['REQUEST_METHOD'] !== 'POST' || (isset($_SERVER['HTTP_X_SITEAGENT']) ? $_SERVER['HTTP_X_SITEAGENT'] : '') !== '1') {
                     http_response_code(400);
@@ -59,6 +61,8 @@ final class SiteAgentPage
                     $out = $agent->noPictures();
                 } elseif ($api === 'undo') {
                     $out = $agent->undo(is_string($in['commit'] ?? null) ? $in['commit'] : '');
+                } elseif ($api === 'release') {
+                    $out = $agent->release(is_string($in['stage'] ?? null) ? $in['stage'] : '');
                 } else {
                     http_response_code(404);
                     $out = ['error' => 'Unknown call.'];
@@ -81,6 +85,12 @@ final class SiteAgentPage
         $links = empty($cfg['home']) ? '' : '<a href="' . $h($cfg['home'][0]) . '">' . $h($cfg['home'][1]) . '</a>';
         if (!empty($cfg['setup'])) $links .= ($links ? ' · ' : '') . '<a href="' . $h($cfg['setup']) . '">Settings</a>';
         $links = $links ? "<p>$links</p>" : '';
+        $live = empty($cfg['live']) ? null : ['domain' => $cfg['live']['domain'], 'open' => !empty($cfg['live']['open']), 'why' => $cfg['live']['why'] ?? 'Publishing is not open yet.', 'ask' => $cfg['live']['ask'] ?? "the site's owner"];
+        $what = $live ? 'Claude changes the <a href="/" target="_blank">test site</a>. ' . $h($live['domain']) . ' stays as it is until you press Publish.' : 'Claude does it and publishes it.';
+        $listed = $live ? 'Changes' : 'Published changes';
+        $json = function ($v) { return json_encode($v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP); };
+        $liveJs = $json($live);
+        $example = $json('For example: ' . ($cfg['example'] ?? '"Add a page about our church, with a link to it on the home page" or "Put this picture under the heading".'));
         $warning = empty($cfg['warning']) ? '' : '<p class="warn" role="alert">' . $h($cfg['warning']) . '</p>';
         echo <<<HTML
 <!DOCTYPE html>
@@ -124,13 +134,19 @@ form>div{align-items:stretch}
 #changes li>span{min-width:0;overflow-wrap:anywhere}
 #changes small{display:block;color:var(--muted)}
 #changes button{padding:6px 12px;flex:none}
+#pub{border-top:1px solid var(--line);background:var(--panel);padding:10px 16px;font-size:14px}
+#pub>div{display:flex;gap:12px;justify-content:space-between;align-items:center;max-width:820px;margin:0 auto}
+#pub span{min-width:0;overflow-wrap:anywhere}
+#pub button{flex:none;min-height:38px}
+#pub[hidden]{display:none}
 @media (max-width:560px){header{padding-right:16px;padding-top:56px}button{padding:0 11px}textarea{min-width:0}}
 </style>
 </head>
 <body>
-<header><h1>Change the website</h1><p>Say in plain words what to add or change on the $site site. Claude does it and publishes it.</p>$links$warning</header>
+<header><h1>Change the website</h1><p>Say in plain words what to add or change on the $site site. $what</p>$links$warning</header>
 <div id="log" aria-live="polite"></div>
-<details id="changes"><summary>Published changes<span id="wait"></span></summary><ul></ul></details>
+<details id="changes"><summary>$listed<span id="wait"></span></summary><ul></ul></details>
+<div id="pub" hidden><div><span role="status"></span><button id="publish" type="button">Publish</button></div></div>
 <form id="f"><p id="pics" hidden><span></span> <button id="nopics" class="link" type="button">Remove</button></p><div>
 <input id="file" type="file" accept="image/*" multiple hidden>
 <button id="pic" class="quiet" type="button" title="Add a picture" aria-label="Add a picture">Picture</button>
@@ -143,6 +159,7 @@ form>div{align-items:stretch}
 (function(){
   var log=document.getElementById('log'), t=document.getElementById('t'), go=document.getElementById('go'), nw=document.getElementById('new');
   var working=false, ready=true, waiting=false;
+  var LIVE=$liveJs, pub=document.getElementById('pub'), publish=document.getElementById('publish'), shown=null;   // LIVE: the public site, where this one is its test site
   var ch=document.getElementById('changes'), pics=document.getElementById('pics'), pic=document.getElementById('pic'), file=document.getElementById('file');
   function call(api, body){
     var opt = body===undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json','X-SiteAgent':'1'}, body:JSON.stringify(body)};
@@ -152,15 +169,30 @@ form>div{align-items:stretch}
   function draw(v){
     ready=v.ready;
     log.textContent='';
-    if(!v.ready){ var e=document.createElement('div'); e.className='empty'; e.textContent='This is not set up yet. Please tell the site\u2019s owner.'; log.appendChild(e); }
-    else if(!v.log.length){ var e2=document.createElement('div'); e2.className='empty'; e2.textContent='For example: "Add a page about our church, with a link to it on the home page" or "Put this picture under the heading".'; log.appendChild(e2); }
+    if(!v.ready){ var e=document.createElement('div'); e.className='empty'; e.textContent='This is not set up yet. Please tell '+(LIVE?LIVE.ask:'the site\u2019s owner')+'.'; log.appendChild(e); }
+    else if(!v.log.length){ var e2=document.createElement('div'); e2.className='empty'; e2.textContent=$example; log.appendChild(e2); }
     v.log.forEach(function(m){ var d=document.createElement('div'); d.className='m '+m.role; d.textContent=m.text; log.appendChild(d); });
     if(v.busy){ var w=document.createElement('div'); w.className='m note'; w.textContent='Claude is working…'; log.appendChild(w); }
     pics.hidden=!v.pictures.length; pics.firstElementChild.textContent='With '+v.pictures.join(', ')+'.';
     log.scrollTop=log.scrollHeight;
     busy(v.busy);
   }
-  function busy(b){ working=b; go.disabled=b||!ready; nw.disabled=b; t.disabled=!ready; pic.disabled=b||!ready; ch.querySelectorAll('button').forEach(function(x){ x.disabled=b; }); }
+  function busy(b){ working=b; go.disabled=b||!ready; nw.disabled=b; t.disabled=!ready; pic.disabled=b||!ready; ch.querySelectorAll('button').forEach(function(x){ x.disabled=b; }); publish.disabled=b||!mayPublish(); }
+  function mayPublish(){ return !!(LIVE&&LIVE.open&&shown&&shown.files&&!shown.blocked&&(!shown.sent||shown.sent.late)); }
+  // What is on the test site only, and the button that puts it on the public one.
+  function offer(w, now){
+    var names=Object.keys(w.files).map(function(f){ return '/'+f; });
+    shown={stage:w.stage, files:names.length, names:names, blocked:w.blocked, sent:w.sent};
+    pub.hidden=!names.length&&!w.blocked;
+    pub.querySelector('span').textContent=w.sent&&!w.sent.late?'Publishing to '+LIVE.domain+'. It takes a few minutes.'
+      :w.sent?'The last publish still isn\u2019t on '+LIVE.domain+' after '+ago(now-w.sent.at)+'. Tell '+LIVE.ask+', or try it again.'
+      :(names.length?'On the test site only: '+names.join(', ')+'. ':'')+(!LIVE.open?LIVE.why:w.blocked||'');
+    publish.disabled=working||!mayPublish();
+  }
+  publish.onclick=function(){
+    if(!confirm('Put this on '+LIVE.domain+' now, for everyone to see?\\n\\n'+shown.names.join('\\n'))) return;
+    busy(true); call('release',{stage:shown.stage}).then(function(v){ draw(v); changes(); }, function(e){ oops(e); changes(); });
+  };
   // What was published, by everybody: whether it is on the site yet, and Undo.
   function ago(s){ var m=Math.round(s/60); return m<1?'a moment':m<60?m+(m===1?' minute':' minutes'):m<2880?Math.round(m/60)+(m<90?' hour':' hours'):Math.round(m/1440)+' days'; }
   function changes(){
@@ -171,6 +203,8 @@ form>div{align-items:stretch}
         var li=document.createElement('li'), s=document.createElement('span'), d=document.createElement('small'), age=r.now-c.at;
         s.textContent=c.request.length>140?c.request.slice(0,139)+'\u2026':c.request;
         var state=c.live!==null?'On the site':age<3600?'Not on the site yet; that usually takes some minutes':'Still not on the site after '+ago(age)+'. It goes there by itself once the computer that publishes the site is running; if it stays like this, tell the site\u2019s owner';
+        if(LIVE) state=c.live===null?(age<3600?'On its way to the test site; that usually takes a few minutes':'Still not on the test site after '+ago(age)+'. Tell '+LIVE.ask)
+          :r.waiting.changes.indexOf(c.commit)>=0?'On the test site only':c.undone||c.undoes?'Nothing left to publish':'On '+LIVE.domain;
         if(c.live===null) n++;
         d.textContent=state+'. '+c.by+', '+new Date(c.at*1000).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})+(c.undone?'. Undone':'');
         s.appendChild(d); li.appendChild(s);
@@ -178,8 +212,9 @@ form>div{align-items:stretch}
           b.onclick=function(){ if(!confirm('Put this back as it was before?')) return; busy(true); call('undo',{commit:c.commit}).then(function(v){ draw(v); changes(); }, oops); }; li.appendChild(b); }
         ul.appendChild(li);
       });
-      document.getElementById('wait').textContent=n?' ('+n+' on the way to the site)':'';
-      if(n) waiting=setTimeout(changes,20000);
+      document.getElementById('wait').textContent=n?' ('+n+' on the way to the '+(LIVE?'test ':'')+'site)':'';
+      if(LIVE) offer(r.waiting, r.now);
+      if(n||LIVE&&r.waiting.sent) waiting=setTimeout(changes,20000);
     }, function(e){ ch.hidden=false; document.getElementById('wait').textContent=': '+e.message; });
   }
   // A picture is made smaller here, to at most 1600 pixels, before it is sent.

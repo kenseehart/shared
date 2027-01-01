@@ -20,7 +20,9 @@ Two targets, each with its own rrsync-confined key (kenseehart/host sites.yaml, 
          church site's hinarios-data/) is stage's own copy. Pages get noindex (robots.txt and an
          X-Robots-Tag header). Success sets the commit status site-deploy/stage.
   live   a deploy-* tag: one pushed by hand, made by the Release run, or an older one to roll back.
-         The key's root is the docroot ~/<domain>. Only a commit of main whose stage deploy passed.
+         The key's root is the docroot ~/<domain>. Only a commit of main whose stage deploy passed,
+         or, where the workflow says content-releases: 'true', what the site's own agent published
+         (web/siteagent, its Publish button): see content_release().
 
 MANIFEST is the site's host.yaml. Keys read here:
 
@@ -54,7 +56,7 @@ Every step fails the run at the first thing that is wrong (no fallbacks):
 --preview is a dry run: it lists every upload and deletion and changes nothing.
 
 Environment: SSH_KEY_FILE (required), SSH_HOST, SSH_USER, GITHUB_REF, GITHUB_SHA,
-GITHUB_REPOSITORY, GITHUB_TOKEN (commit statuses), CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID
+GITHUB_REPOSITORY, GITHUB_TOKEN (commit statuses), CONTENT_RELEASES ('true' or not), CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID
 (proxied sites, live), ROLLBACK_TAG, GITHUB_STEP_SUMMARY, GITHUB_OUTPUT,
 SITE_DEPLOY_TARGET_ROOT (tests only: sync into this local directory instead of over SSH).
 """
@@ -215,7 +217,34 @@ def stage_passed(sha: str) -> bool:
     return False
 
 
-def check_ref(target: str, preview: bool) -> str:
+def content_release(sha: str, folders: list[str]) -> str:
+    """What the agent's Publish button makes: one commit on top of the version that is live, which is a commit
+    of main or another such release. It changes only files of the site's folders, none of them PHP or a dotfile,
+    and each is byte for byte what stage showed: the commit names the commit of main it took them from
+    (Published-From), whose stage deploy passed. Returns the commit of main it all stands on."""
+    while not on_main(sha):
+        short = sha[:12]
+        parents = git("rev-list", "--parents", "-n", "1", sha).split()[1:]
+        source = re.findall(r"^Published-From: ([0-9a-f]{40})$", git("log", "-1", "--format=%B", sha), re.M)
+        if len(parents) != 1 or len(source) != 1:
+            raise DeployError(f"{short} is not a commit of main, nor one that the site's agent published")
+        if not on_main(source[0]) or not stage_passed(source[0]):
+            raise DeployError(f"{short} was published from {source[0][:12]}, which is not a commit of main with a passed stage deploy")
+        paths = [p for p in git("diff-tree", "-r", "-z", "--no-renames", "--name-only", parents[0], sha).split("\0") if p]
+        for path in paths:
+            if not any(path.startswith(f"{f}/") for f in folders):
+                raise DeployError(f"{short} changes {path}, which is not one of the site's files")
+            if re.search(r"(^|/)\.|\.(php|phtml|phar)$", path, re.I):
+                raise DeployError(f"{short} changes {path}: code and settings go live only by a release of main")
+        # the same blob and mode there, or gone there too
+        differ = subprocess.run(["git", "--literal-pathspecs", "diff", "--quiet", source[0], sha, "--", *paths]).returncode if paths else 0
+        if differ:
+            raise DeployError(f"{short} has files that are not as they were on stage ({source[0][:12]})")
+        sha = parents[0]
+    return sha
+
+
+def check_ref(target: str, preview: bool, folders: list[str] = ()) -> str:
     """The commit to deploy, after refusing any ref the target does not allow."""
     ref = os.environ.get("GITHUB_REF", "")
     sha = git("rev-parse", "HEAD")
@@ -231,10 +260,13 @@ def check_ref(target: str, preview: bool) -> str:
     tagged = git("rev-parse", f"refs/tags/{tag}^{{commit}}")
     if tagged != sha:
         raise DeployError(f"checked out {sha[:12]}, but {tag} is {tagged[:12]}")
+    base = sha
     if not on_main(sha):
-        raise DeployError(f"{tag} ({sha[:12]}) is not a commit of main: tag a commit of main")
-    if not stage_passed(sha):
-        raise DeployError(f"{tag} ({sha[:12]}) has no passed stage deploy ({STATUS_CONTEXT}): "
+        if os.environ.get("CONTENT_RELEASES") != "true":
+            raise DeployError(f"{tag} ({sha[:12]}) is not a commit of main: tag a commit of main")
+        base = content_release(sha, list(folders))
+    if not stage_passed(base):
+        raise DeployError(f"{tag} ({base[:12]}) has no passed stage deploy ({STATUS_CONTEXT}): "
                           "push it to main, check stage, then release")
     return sha
 
@@ -478,7 +510,8 @@ def summary(text: str) -> None:
 def deploy(manifest: Path, target: str, preview: bool, allow_mass_delete: bool) -> int:
     """Returns the number of files changed (or that would change)."""
     site = load_site(manifest)
-    sha = check_ref(target, preview)
+    top = Path(git("rev-parse", "--show-toplevel")) if target == "live" and os.environ.get("CONTENT_RELEASES") == "true" else None
+    sha = check_ref(target, preview, [f.local.relative_to(top).as_posix() for f in site.folders] if top else [])
     for folder in site.folders:
         if not folder.local.is_dir():
             raise DeployError(f"local folder not found: {folder.local}")

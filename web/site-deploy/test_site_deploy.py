@@ -40,7 +40,7 @@ static:
 def server(tmp_path, monkeypatch):
     root = tmp_path / "server"
     monkeypatch.setenv("SITE_DEPLOY_TARGET_ROOT", str(root))
-    monkeypatch.setattr(sd, "check_ref", lambda target, preview: "0" * 40)
+    monkeypatch.setattr(sd, "check_ref", lambda *a: "0" * 40)
     return root
 
 
@@ -229,6 +229,71 @@ def test_check_ref(tmp_path, monkeypatch):
         sd.check_ref("live", False)
     git(repo, "checkout", "-q", "deploy-20261213-1900")
     assert sd.check_ref("live", False)
+
+
+def test_content_release(tmp_path, monkeypatch):
+    """What the agent's Publish button tags goes live, and nothing that only looks like it."""
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True)
+    for k, v in {"user.name": "t", "user.email": "t@t"}.items():
+        git(repo, "config", k, v)
+
+    def commit(msg, files):
+        for rel, text in files.items():
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.unlink() if text is None else p.write_text(text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", msg)
+        return git(repo, "rev-parse", "HEAD")
+
+    live = commit("live", {"site/index.html": "1", "site/old.html": "o", "site/x.php": "1", "site/a b.html": "1", "host.yaml": "1"})
+    commit("code, not released", {"site/x.php": "2", "site/theme.css": "2", "site/.htaccess": "2"})
+    stage = commit("the agent's edits", {"site/index.html": "2", "site/old.html": None, "site/a b.html": "2"})
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("CONTENT_RELEASES", "true")
+    monkeypatch.delenv("ROLLBACK_TAG", raising=False)
+    failed = set()
+    monkeypatch.setattr(sd, "stage_passed", lambda sha: sha not in failed)
+
+    def check(msg, files, parent=live, tag=[0]):
+        git(repo, "checkout", "-q", "--detach", parent)
+        commit(msg, files)
+        tag[0] += 1
+        name = f"deploy-20270101-{tag[0]:04d}"
+        git(repo, "tag", name)
+        monkeypatch.setenv("GITHUB_REF", f"refs/tags/{name}")
+        return sd.check_ref("live", False, ["site"])
+
+    said = f"publish\n\n- index.html\n\nPublished-From: {stage}"
+    edits = {"site/index.html": "2", "site/old.html": None, "site/a b.html": "2"}
+    first = check(said, edits)
+    assert first == git(repo, "rev-parse", "HEAD") and (repo / "site/x.php").read_text() == "1"      # the code stays as live has it
+    git(repo, "checkout", "-q", "--detach", stage)
+    later = commit("more edits", {"site/index.html": "3"})
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    assert check(said.replace(stage, later), {"site/index.html": "3"}, parent=first)                  # on top of another one
+    for why, msg, files in [
+        ("not as they were on stage", said, {"site/index.html": "never on stage"}),
+        ("not as they were on stage", said, {"site/new.html": "never on stage"}),
+        ("only by a release", said, {"site/x.php": "2"}),
+        ("only by a release", said, {"site/.htaccess": "2"}),
+        ("not one of the site's files", said, {"host.yaml": "2"}),
+        ("nor one that the site's agent", "just a commit", edits),
+        ("not a commit of main with", said.replace(stage, first), edits),
+    ]:
+        with pytest.raises(sd.DeployError, match=why):
+            check(msg, files)
+    failed.add(stage)
+    with pytest.raises(sd.DeployError, match="not a commit of main with"):
+        check(said, edits)
+    failed.clear()
+    monkeypatch.setenv("CONTENT_RELEASES", "false")
+    with pytest.raises(sd.DeployError, match="tag a commit of main"):
+        check(said, edits)
 
 
 def test_main_arguments():

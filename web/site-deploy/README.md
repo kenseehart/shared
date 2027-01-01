@@ -26,3 +26,6 @@ redirect; the Google client needs `https://stage.<domain>/auth/google.php` as a 
 
 Proxied sites (Cloudflare) need the `CLOUDFLARE_PURGE_TOKEN` secret for live deploys (Zone > Cache
 Purge). A failed purge fails the run.
+
+`content-releases: 'true'` also lets a `deploy-*` tag go live that isn't on main, when it is what the site's own agent
+published (`web/siteagent`): the live version plus files exactly as stage has them, never code. Default off.
