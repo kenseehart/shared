@@ -181,18 +181,14 @@ final class SiteAuthSite extends SiteAuthMulti
 {
     private static $c = null;
 
-    /** False if this copy of the site (stage or live) doesn't take part. */
     public static function start(array $c)
     {
-        if (empty($c['domain']) || !isset($c['on'], $c['accept']) || array_diff((array)$c['on'], ['stage', 'live'])
-            || !in_array($c['accept'], ['everyone', 'admins', 'nobody'], true)) {
-            throw new SiteAuthError("siteauth config: central is ['domain' => ..., 'on' => ['stage', 'live'] or one of them, 'accept' => 'everyone', 'admins' or 'nobody']");
+        if (empty($c['domain']) || !in_array(isset($c['accept']) ? $c['accept'] : '', ['everyone', 'admins', 'nobody'], true)) {
+            throw new SiteAuthError("siteauth config: central is ['domain' => ..., 'on' => tiers, 'accept' => 'everyone', 'admins' or 'nobody']");
         }
         self::$c = $c;
-        if (!in_array(self::onStage() ? 'stage' : 'live', (array)$c['on'], true)) return false;
         if (!SiteAuth::adminPrivileges()) throw new SiteAuthError('roles.json does not say which privileges are admin');
         self::setUp();
-        return true;
     }
 
     private static function accepts($account)
@@ -399,7 +395,6 @@ final class SiteAuthCentral extends SiteAuthMulti
     {
         self::$sites = $sites;
         self::setUp();
-        return true;
     }
 
     /** $person's number at $site: theirs for good, and nothing another site could recognize. */

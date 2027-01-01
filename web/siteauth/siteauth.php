@@ -141,10 +141,18 @@ final class SiteAuth
         self::$user = false;
         self::$why = null;
         self::$multi = null;
-        if ($config['central'] !== null || $config['central_of'] !== null) {
+        $half = null;
+        if ($config['central_of'] !== null) {
+            $half = 'SiteAuthCentral';
+        } elseif ($config['central'] !== null) {
+            $on = isset($config['central']['on']) ? (array)$config['central']['on'] : [];
+            if (!$on || array_diff($on, ['stage', 'live'])) throw new SiteAuthError("siteauth config: central needs on => ['stage', 'live'] or one of them");
+            if (in_array(self::siteHost() === $domain ? 'live' : 'stage', $on, true)) $half = 'SiteAuthSite';
+        }
+        if ($half) {
             require_once __DIR__ . '/multisite.php';
-            $half = $config['central'] !== null ? 'SiteAuthSite' : 'SiteAuthCentral';
-            if ($half::start($config['central'] !== null ? $config['central'] : $config['central_of'])) self::$multi = $half;
+            $half::start($half === 'SiteAuthCentral' ? $config['central_of'] : $config['central']);
+            self::$multi = $half;
         }
     }
 
