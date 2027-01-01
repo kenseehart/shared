@@ -86,18 +86,18 @@ abstract class SiteAuthMulti
         if (is_file("$dir/key.json")) return;
         SiteAuth::locked("$dir/key.json", 'its multi-site key', function () use ($dir) {
             if (is_file("$dir/key.json")) return;
-            $pair = sodium_crypto_sign_keypair();
-            SiteAuth::writeJson("$dir/public.json", ['key' => base64_encode(sodium_crypto_sign_publickey($pair))], 'its multi-site key');
-            SiteAuth::writeJson("$dir/key.json", ['key' => base64_encode(sodium_crypto_sign_secretkey($pair))], 'its multi-site key');
+            $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+            if (!$key || !openssl_pkey_export($key, $pem)) throw new SiteAuthError('siteauth cannot make its multi-site key: ' . openssl_error_string());
+            SiteAuth::writeJson("$dir/public.json", ['key' => openssl_pkey_get_details($key)['key']], 'its multi-site key');
+            SiteAuth::writeJson("$dir/key.json", ['key' => $pem], 'its multi-site key');
         });
     }
 
     private static function readKey($file)
     {
         $k = json_decode((string)@file_get_contents($file), true);
-        $key = is_array($k) && isset($k['key']) ? base64_decode($k['key'], true) : false;
-        if (!$key) throw new SiteAuthError("siteauth cannot read $file");
-        return $key;
+        if (!is_array($k) || empty($k['key'])) throw new SiteAuthError("siteauth cannot read $file");
+        return $k['key'];
     }
 
     // ------------------------------------------------------------------
@@ -109,7 +109,10 @@ abstract class SiteAuthMulti
         $data += ['kind' => $kind, 'from' => SiteAuth::siteHost(), 'to' => self::host($domain),
                   'id' => bin2hex(random_bytes(16)), 'exp' => SiteAuth::now() + self::ANSWER_TTL];
         $payload = SiteAuth::b64(json_encode($data));
-        return $payload . '.' . SiteAuth::b64(sodium_crypto_sign_detached('multisite|' . $payload, self::readKey(self::dir() . '/key.json')));
+        if (!openssl_sign('multisite|' . $payload, $sig, self::readKey(self::dir() . '/key.json'), OPENSSL_ALGO_SHA256)) {
+            throw new SiteAuthError('siteauth cannot sign for multi-site login: ' . openssl_error_string());
+        }
+        return $payload . '.' . SiteAuth::b64($sig);
     }
 
     /** What a message of $kind from $domain to here says, or null if it is not one, is late, or was used before. */
@@ -117,9 +120,8 @@ abstract class SiteAuthMulti
     {
         if (!is_string($token) || substr_count($token, '.') !== 1) return null;
         list($payload, $sig) = explode('.', $token);
-        $sig = (string)SiteAuth::unb64($sig);
-        if (strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES
-            || !sodium_crypto_sign_verify_detached($sig, 'multisite|' . $payload, self::readKey(self::dirOf($domain) . '/public.json'))) return null;
+        $key = self::readKey(self::dirOf($domain) . '/public.json');
+        if (openssl_verify('multisite|' . $payload, (string)SiteAuth::unb64($sig), $key, OPENSSL_ALGO_SHA256) !== 1) return null;
         $d = json_decode((string)SiteAuth::unb64($payload), true);
         if (!is_array($d) || $d['kind'] !== $kind || $d['from'] !== self::host($domain) || $d['to'] !== SiteAuth::siteHost()
             || $d['exp'] < SiteAuth::now()) return null;

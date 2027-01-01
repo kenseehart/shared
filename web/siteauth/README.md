@@ -231,8 +231,8 @@ else none of it runs. How it works and why is at the top of `multisite.php`.
 - **Ending it**: signing out of a site ends it there. "Sign out everywhere" on the
   central page ends every sign-in that came from it. Taking the privilege from someone
   stops new ones; what they have open ends with that, or when its days are over.
-- Needs PHP's sodium, and all sites on one hosting account (they read each other's
-  public key and ended sign-ins in `~/.siteauth/<domain>/multisite/`).
+- Needs all sites on one hosting account: they read each other's public key and
+  ended sign-ins in `~/.siteauth/<domain>/multisite/`.
 
 ## Not in this version
 
