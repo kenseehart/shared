@@ -51,6 +51,8 @@ final class SiteAuth
     private static $user = false;
     /** @var string|null  why a session that was sent doesn't count: 'ended', or 'unknown' when that can't be looked up */
     private static $why = null;
+    /** @var string|null  the class in multisite.php that does this site's part of multi-site login; null: it takes no part */
+    private static $multi = null;
 
     // ------------------------------------------------------------------
     // Setup
@@ -82,6 +84,11 @@ final class SiteAuth
      *   google      optional ['client_id' => ..., 'client_secret' => ...]; if
      *               absent, <state_dir>/google.json is read. No client, no button.
      *   http_post   optional callable($url, array $form): ?string (tests)
+     *   central     optional, multi-site login (multisite.php): ['domain' => "id.agi.green", 'on' => ['stage'] or
+     *               ['stage', 'live'], 'accept' => 'everyone' who has it, only this site's 'admins', or 'nobody'].
+     *               The central page itself has central_of instead: [domain => name] of the sites that take part.
+     *   site_url    optional callable($host): string, the start of its addresses (tests)
+     *   http_get    optional callable($url): ?string (tests)
      */
     public static function boot(array $config)
     {
@@ -112,6 +119,10 @@ final class SiteAuth
             'cookie_secure' => true,
             'google' => null,
             'http_post' => null,
+            'central' => null,
+            'central_of' => null,
+            'site_url' => null,
+            'http_get' => null,
         ];
         self::$cfg = $config;
         self::$model = self::loadModel($config['roles_file']);
@@ -129,9 +140,17 @@ final class SiteAuth
         }
         self::$user = false;
         self::$why = null;
+        self::$multi = null;
+        if ($config['central'] !== null || $config['central_of'] !== null) {
+            require_once __DIR__ . '/multisite.php';
+            $half = $config['central'] !== null ? 'SiteAuthSite' : 'SiteAuthCentral';
+            if ($half::start($config['central'] !== null ? $config['central'] : $config['central_of'])) self::$multi = $half;
+        }
     }
 
-    private static function homeDir()
+    public static function config($key) { return self::$cfg[$key]; }
+
+    public static function homeDir()
     {
         // The web root is ~/<domain> on A2; its parent is the account home.
         $docroot = isset($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] : '';
@@ -151,7 +170,10 @@ final class SiteAuth
         if (!is_array($m) || !isset($m['roles'], $m['privileges'])) {
             throw new SiteAuthError("$file is not a role model");
         }
-        $m += ['aliases' => [], 'sites' => []];
+        $m += ['aliases' => [], 'sites' => [], 'admin' => []];
+        foreach ($m['admin'] as $p) {
+            if (!isset($m['privileges'][$p])) throw new SiteAuthError("admin names the unknown privilege $p");
+        }
         foreach ($m['roles'] as $role => $privs) {
             foreach ($privs as $p) {
                 if ($p !== '*' && !isset($m['privileges'][$p])) {
@@ -186,6 +208,9 @@ final class SiteAuth
     {
         return array_values(array_intersect(array_keys(self::$model['privileges']), self::$model['sites'][strtolower(self::$cfg['domain'])]));
     }
+
+    /** The privileges that open admin pages (roles.json, admin): multi-site login asks for a passkey before those. */
+    public static function adminPrivileges() { return self::$model['admin']; }
 
     /** A role this site may give: known, and every privilege it carries is one the site uses. */
     private static function siteRole($role)
@@ -283,13 +308,13 @@ final class SiteAuth
     private static function sessionCookie() { return self::$cfg['cookie_secure'] ? '__Host-siteauth' : 'siteauth'; }
     private static function csrfCookie() { return self::$cfg['cookie_secure'] ? '__Host-siteauth-csrf' : 'siteauth-csrf'; }
 
-    private static function now()
+    public static function now()
     {
         $f = self::$cfg['now'];
         return $f ? (int)$f() : time();
     }
 
-    private static function cookie($name)
+    public static function cookie($name)
     {
         $jar = self::$cfg['cookies'] !== null ? self::$cfg['cookies'] : $_COOKIE;
         return isset($jar[$name]) ? (string)$jar[$name] : null;
@@ -315,6 +340,7 @@ final class SiteAuth
      * whichever of its addresses was used, so store and compare by it. signed_in_with: the one that was. privileges: what this person may do now, so
      * without the ones they switched off. off: those, of the ones their roles give them. Decide by
      * privileges (or can()), never by roles: a role stays listed while its privileges are off.
+     * needs_passkey, with multi-site login: privileges they get back with their passkey (requirePrivilege asks for it).
      */
     public static function user()
     {
@@ -325,20 +351,23 @@ final class SiteAuth
             $account = self::accountOf($s['e']);
             $roles = self::$cfg['people'][$account];
             $held = self::privilegesOf($roles);
+            $wait = self::$multi ? array_intersect($held, (self::$multi)::waiting($s, $account)) : [];
             self::$user = ['email' => $account, 'signed_in_with' => $s['e'], 'roles' => $roles,
-                           'privileges' => array_values(array_diff($held, $s['off'])),
+                           'privileges' => array_values(array_diff($held, $s['off'], $wait)),
                            'off' => array_values(array_intersect($held, $s['off']))];
+            if ($wait) self::$user['needs_passkey'] = array_values(array_diff($wait, $s['off']));
         }
         return self::$user;
     }
 
     /** The signed-in person's verified session, or null (nobody, no longer in the config, or ended). */
-    private static function session()
+    public static function session()
     {
         self::$why = null;
         $s = self::verifySession(self::cookie(self::sessionCookie()));
         if ($s === null || self::accountOf($s['e']) === null || !self::holds($s['e'], $s['iat'])) return null;
         self::$why = self::isMarked(self::$cfg['state_dir'] . '/ended', $s['s']);
+        if (self::$why === null && self::$multi) self::$why = (self::$multi)::endedWhy($s, self::accountOf($s['e']));
         return self::$why === null ? $s : null;
     }
 
@@ -346,7 +375,7 @@ final class SiteAuth
      * 'ended' if $name is marked in $dir, null if it isn't, 'unknown' if that can't be told: then the sign-in
      * doesn't count, and the sign-in page says why.
      */
-    private static function isMarked($dir, $name)
+    public static function isMarked($dir, $name)
     {
         if (!is_dir($dir) || !is_readable($dir) || !is_executable($dir)) {
             error_log("siteauth: cannot read $dir, so no sign-in counts");
@@ -356,13 +385,18 @@ final class SiteAuth
     }
 
     /** Marks $name in $dir until $until, and clears the marks whose time is over. A mark's file time is when it is over. */
-    private static function mark($dir, $name, $until)
+    public static function mark($dir, $name, $until)
     {
         $tmp = "$dir/." . bin2hex(random_bytes(8));
         if (@file_put_contents($tmp, (string)self::now()) === false || !@touch($tmp, $until) || !@rename($tmp, "$dir/$name")) {
             @unlink($tmp);
             throw new SiteAuthError('siteauth cannot record that a sign-in ended');
         }
+        self::sweep($dir);
+    }
+
+    public static function sweep($dir)
+    {
         foreach (scandir($dir) as $f) {
             if ($f[0] !== '.' && @filemtime("$dir/$f") < self::now()) @unlink("$dir/$f");
         }
@@ -371,7 +405,7 @@ final class SiteAuth
     /** What a session made from $s keeps of the sign-in itself. */
     private static function signInOf(array $s)
     {
-        return array_intersect_key($s, ['s' => 1, 'at' => 1, 'pk' => 1]);
+        return array_intersect_key($s, ['s' => 1, 'at' => 1, 'pk' => 1, 'm' => 1]);
     }
 
     // ------------------------------------------------------------------
@@ -385,7 +419,7 @@ final class SiteAuth
         $out = [];
         foreach (self::sitePrivileges() as $key) {
             $description = self::$model['privileges'][$key];
-            $on = in_array($key, $u['privileges'], true);
+            $on = in_array($key, $u['privileges'], true) || in_array($key, isset($u['needs_passkey']) ? $u['needs_passkey'] : [], true);
             if ($on || in_array($key, $u['off'], true)) $out[] = ['key' => $key, 'description' => $description, 'on' => $on];
         }
         return $out;
@@ -426,15 +460,16 @@ final class SiteAuth
     {
         if (self::can($privilege)) return self::user();
         self::noStore();
-        if (self::user() === null) {
-            $next = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/';
-            header('Location: ' . self::$cfg['auth_path'] . '/?next=' . rawurlencode(self::safeNext($next)), true, 302);
+        $next = self::safeNext(isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/');
+        $u = self::user();
+        if ($u === null) {
+            if (self::$multi) (self::$multi)::comeBack($next);
+            header('Location: ' . self::$cfg['auth_path'] . '/?next=' . rawurlencode($next), true, 302);
             exit;
         }
+        if (in_array($privilege, isset($u['needs_passkey']) ? $u['needs_passkey'] : [], true)) (self::$multi)::askPasskey($next);
         http_response_code(403);
-        $u = self::user();
         if (in_array($privilege, $u['off'], true)) {
-            $next = self::safeNext(isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/');
             self::page('Switched off', '<p>You switched off the privilege this page needs: <b>'
                 . self::h(self::$model['privileges'][$privilege]) . '</b>.</p><p><a href="' . self::h(self::$cfg['auth_path'])
                 . '/?next=' . self::h(rawurlencode($next)) . '#privileges">Your privileges</a></p><p><a href="'
@@ -450,8 +485,8 @@ final class SiteAuth
     // ------------------------------------------------------------------
     // Session cookie: base64url(json) . "." . base64url(hmac)
 
-    private static function b64($s) { return rtrim(strtr(base64_encode($s), '+/', '-_'), '='); }
-    private static function unb64($s) { return base64_decode(strtr($s, '-_', '+/'), true); }
+    public static function b64($s) { return rtrim(strtr(base64_encode($s), '+/', '-_'), '='); }
+    public static function unb64($s) { return base64_decode(strtr($s, '-_', '+/'), true); }
 
     /**
      * The session holds the address that signed in, not its account, so taking an address off an account
@@ -459,7 +494,7 @@ final class SiteAuth
      * $off: the privileges this session has switched off. $exp: when it ends (default: session_days from now).
      * $proof: when a code or Google last showed that this person reads $email's mail, 0 for not in this session.
      * $signIn: the sign-in it is from: 's' its number, by which it can be ended, 'at' when it was, 'pk' when a
-     * passkey was used here. Default: a new one, now.
+     * passkey was used here, 'm' what the central page said of it (multisite.php). Default: a new one, now.
      */
     public static function makeSession($email, array $off = [], $exp = null, $proof = 0, array $signIn = [])
     {
@@ -490,7 +525,7 @@ final class SiteAuth
         return ['e' => $email, 'iat' => isset($data['iat']) ? (int)$data['iat'] : 0, 'exp' => $data['exp'], 'off' => $off, 'proof' => $proof] + self::signInOf($data);
     }
 
-    private static function setCookie($name, $value, $maxAge)
+    public static function setCookie($name, $value, $maxAge)
     {
         if (self::$cfg['cookies'] !== null) {           // tests
             self::$cfg['cookies'][$name] = $value;
@@ -528,7 +563,7 @@ final class SiteAuth
     }
 
     /** All of it or nothing: written beside the file, then put in its place. */
-    private static function writeJson($file, array $data, $what)
+    public static function writeJson($file, array $data, $what)
     {
         $tmp = $file . '.' . bin2hex(random_bytes(4));
         $text = json_encode($data);
@@ -544,7 +579,7 @@ final class SiteAuth
         return self::locked(self::codeFile($email), 'its codes', function () use ($email, $fn) { return $fn(self::readCode($email)); });
     }
 
-    private static function locked($file, $what, callable $fn)
+    public static function locked($file, $what, callable $fn)
     {
         $lock = @fopen("$file.lock", 'c');
         if (!$lock || !flock($lock, LOCK_EX)) throw new SiteAuthError("siteauth cannot lock $what");
@@ -642,7 +677,7 @@ final class SiteAuth
      * changed meanwhile (a sign-out, a privilege). Called by me.php, which the badge asks on every page and no
      * cache keeps. Someone no longer in the config has no session, so nothing to renew.
      */
-    private static function renewSession()
+    public static function renewSession()
     {
         if (!self::$cfg['session_renew']) return;
         $s = self::session();
@@ -651,11 +686,11 @@ final class SiteAuth
         self::setCookie(self::sessionCookie(), self::makeSession($s['e'], $s['off'], null, $s['proof'], self::signInOf($s)), $days);
     }
 
-    /** Signs $email in, in place of whoever this browser was signed in as. $proof, $signIn: see makeSession. */
-    private static function startSession($email, $proof, array $signIn = [])
+    /** Signs $email in, in place of whoever this browser was signed in as. $proof, $signIn, $off: see makeSession. */
+    public static function startSession($email, $proof, array $signIn = [], array $off = [])
     {
         self::endSession();
-        self::setCookie(self::sessionCookie(), self::makeSession($email, [], null, $proof, $signIn), 86400 * self::$cfg['session_days']);
+        self::setCookie(self::sessionCookie(), self::makeSession($email, $off, null, $proof, $signIn), 86400 * self::$cfg['session_days']);
         self::$user = false;
     }
 
@@ -666,6 +701,7 @@ final class SiteAuth
         if (self::$why === 'unknown') throw new SiteAuthError('siteauth cannot record that a sign-in ended');
         if ($s === null) return;
         self::mark(self::$cfg['state_dir'] . '/ended', $s['s'], self::now() + 86400 * (self::$cfg['session_days'] + 1));    // no copy lasts longer
+        if (self::$multi) (self::$multi)::signInEnded($s);
     }
 
     /** Signs out: this browser forgets the sign-in, and the server ends it, so a copy of it stops working too. */
@@ -676,8 +712,23 @@ final class SiteAuth
         } finally {
             self::setCookie(self::sessionCookie(), '', 0);
             self::$user = null;
+            if (self::$multi) (self::$multi)::signedOut();
         }
     }
+
+    /** Where to go after signing in here, on the way to $next. */
+    private static function afterSignIn($next) { return self::$multi ? (self::$multi)::afterSignIn($next) : $next; }
+
+    /** auth/central.php, for multi-site login (multisite.php). */
+    public static function handleCentral()
+    {
+        self::noStore();
+        if (self::$multi) (self::$multi)::handle();
+        http_response_code(404);
+        self::page('Not here', '<p>There is nothing at this address. <a href="/">Back to the site</a></p>');
+    }
+
+    public static function mac($text) { return hash_hmac('sha256', $text, self::$secret); }
 
     // ------------------------------------------------------------------
     // Addresses a person adds to their own account (add_emails). Kept in <state_dir>/added-emails.json:
@@ -903,7 +954,7 @@ final class SiteAuth
     // ------------------------------------------------------------------
     // The sign-in pages (auth/index.php, auth/logout.php, auth/me.php)
 
-    private static function csrfToken()
+    public static function csrfToken()
     {
         $t = self::cookie(self::csrfCookie());
         if (!$t || !preg_match('/^[a-f0-9]{32}$/', $t)) {
@@ -913,7 +964,7 @@ final class SiteAuth
         return $t;
     }
 
-    private static function csrfOk()
+    public static function csrfOk()
     {
         $t = self::cookie(self::csrfCookie());
         $sent = isset($_POST['csrf']) ? (string)$_POST['csrf'] : '';
@@ -971,7 +1022,7 @@ final class SiteAuth
                 $step = 'code';
                 try {
                     if (self::verifyCode($email, $_POST['code'])) {
-                        header('Location: ' . $next, true, 303);
+                        header('Location: ' . self::afterSignIn($next), true, 303);
                         exit;
                     }
                     $msg = "That code didn't work. Check the newest email, or ask for a new code.";
@@ -1004,6 +1055,7 @@ final class SiteAuth
             ];
             $msg = isset($errors[$_GET['error']]) ? $errors[$_GET['error']] : '';
         }
+        if (isset($_GET['central']) && $msg === '' && self::$multi) $msg = (self::$multi)::message($_GET['central']);
         $hidden = '<input type="hidden" name="csrf" value="' . self::h($csrf) . '"><input type="hidden" name="next" value="' . self::h($next) . '">';
         $other = '';
         if ($step === 'email' && !$u) {
@@ -1068,6 +1120,7 @@ final class SiteAuth
                 self::setPrivilegesOff($body['off']);
             } else self::renewSession();
             $u = self::user();
+            if ($u === null && self::$multi && (self::$multi)::mayComeBack()) header('X-SiteAuth-Come-Back: 1');     // badge.js
             if ($u !== null) $u += ['site' => self::$cfg['domain'], 'here' => self::sitePrivileges()];
             if ($u !== null && ($post || isset($_GET['held']))) $u += ['held' => self::heldPrivileges(), 'csrf' => self::csrfToken()];
             echo json_encode($u);
@@ -1301,7 +1354,7 @@ final class SiteAuth
         if ($op === 'register-options') return self::passkeyRegisterOptions();
         if ($op === 'register') return ['id' => self::passkeyRegister((array)($body['credential'] ?? []), (string)($body['label'] ?? ''))];
         if ($op === 'login-options') return self::passkeyLoginOptions();
-        if ($op === 'login') return ['email' => self::passkeyLogin((array)($body['credential'] ?? []))];
+        if ($op === 'login') return ['email' => self::passkeyLogin((array)($body['credential'] ?? [])), 'next' => self::afterSignIn(self::safeNext($body['next'] ?? '/'))];
         if ($op === 'remove') { self::passkeyRemove((string)($body['id'] ?? '')); return ['ok' => true]; }
         throw new SiteAuthError('Unknown request.');
     }
@@ -1438,6 +1491,12 @@ final class SiteAuth
             . '<p><a href="/">Back to the site</a></p>';
     }
 
+    /** A button that asks for a passkey and then opens $next, for a page of multisite.php. */
+    public static function passkeyButton($label, $next)
+    {
+        return '<div class="ways"><button type="button" id="sa-passkey" hidden>' . self::h($label) . '</button></div><script>' . self::passkeyJs(self::csrfToken(), $next) . '</script>';
+    }
+
     private static function passkeyJs($csrf, $next)
     {
         return 'var SA_CSRF=' . json_encode($csrf) . ',SA_NEXT=' . json_encode($next) . ';' . <<<'JS'
@@ -1449,7 +1508,7 @@ var call=function(op,extra){var body=Object.assign({op:op},extra||{});return fet
 var say=function(t){var m=$('sa-msg');if(!m){m=document.createElement('p');m.className='msg';m.id='sa-msg';var w=document.querySelector('.ways');w.parentNode.insertBefore(m,w)}m.textContent=t};
 if(!window.PublicKeyCredential||!navigator.credentials)return;
 var login=$('sa-passkey');
-if(login){login.hidden=false;login.onclick=function(){call('login-options').then(function(o){o.challenge=unb64(o.challenge);return navigator.credentials.get({publicKey:o})}).then(function(c){return call('login',{credential:{rawId:b64(c.rawId),clientDataJSON:b64(c.response.clientDataJSON),authenticatorData:b64(c.response.authenticatorData),signature:b64(c.response.signature)}})}).then(function(){location.href=SA_NEXT}).catch(function(e){say(e.name==='NotAllowedError'?'Passkey sign-in was cancelled.':e.message)})}}
+if(login){login.hidden=false;login.onclick=function(){call('login-options').then(function(o){o.challenge=unb64(o.challenge);return navigator.credentials.get({publicKey:o})}).then(function(c){return call('login',{next:SA_NEXT,credential:{rawId:b64(c.rawId),clientDataJSON:b64(c.response.clientDataJSON),authenticatorData:b64(c.response.authenticatorData),signature:b64(c.response.signature)}})}).then(function(r){location.href=r.next}).catch(function(e){say(e.name==='NotAllowedError'?'Passkey sign-in was cancelled.':e.message)})}}
 var add=$('sa-add');
 if(add){add.hidden=false;add.onclick=function(){call('register-options').then(function(o){o.challenge=unb64(o.challenge);o.user.id=unb64(o.user.id);o.excludeCredentials=o.excludeCredentials.map(function(x){return{type:x.type,id:unb64(x.id)}});return navigator.credentials.create({publicKey:o})}).then(function(c){var ua=(navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||'';return call('register',{label:'Passkey'+(ua?' on '+ua:''),credential:{rawId:b64(c.rawId),clientDataJSON:b64(c.response.clientDataJSON),attestationObject:b64(c.response.attestationObject)}})}).then(function(){location.reload()}).catch(function(e){say(e.name==='NotAllowedError'||e.name==='InvalidStateError'?'No passkey was added.':e.message)})}}
 document.querySelectorAll('.sa-remove').forEach(function(b){b.onclick=function(){if(!confirm('Remove this passkey from this site?'))return;call('remove',{id:b.dataset.id}).then(function(){location.reload()}).catch(function(e){say(e.message)})}});
@@ -1504,7 +1563,7 @@ JS;
         }
         $r = self::googleFinish($_GET);
         if ($r !== 'ok') self::googleBack($r);
-        header('Location: ' . self::$lastNext, true, 303);
+        header('Location: ' . self::afterSignIn(self::$lastNext), true, 303);
         exit;
     }
 

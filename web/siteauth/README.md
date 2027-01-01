@@ -202,10 +202,37 @@ php web/siteauth/tests/add_emails_test.php      # people add their own, over HTT
 php web/siteauth/tests/sites_test.php           # which site uses and lists what
 php web/siteauth/tests/renew_test.php           # a visit starts the days again (session_renew)
 php web/siteauth/tests/ended_test.php           # signing out ends a sign-in on the server
+php web/siteauth/tests/multisite_test.php       # two sites and a central page, over HTTP
 php web/siteauth/tests/codes_test.php           # the limits on codes, also for many requests at once
 php web/siteauth/tests/mail_test.php            # the headers of the mail with a code
 php web/siteauth/tests/passkey_google_test.php
 ```
+
+## Multi-site login (`multisite.php`)
+
+Someone with the privilege `multisite` signs in on one site and the others know it
+(Ken, 2027-01-01). Off unless a site's config turns it on; then this file is loaded,
+else none of it runs. How it works and why is at the top of `multisite.php`.
+
+- **The central page** is a siteauth site of its own (id.agi.green; kenseehart/host
+  `id/`). Its config lists the people (`'users' => [address => 'multisite']`, its
+  sysadmins have it anyway) and the sites: `'central_of' => ['example.org' => 'Example']`.
+  Its front page calls `SiteAuthCentral::home()`. Give it `session_days` 400 and
+  `session_renew`.
+- **A site** takes part with
+  `'central' => ['domain' => 'id.agi.green', 'on' => ['stage'], 'accept' => 'everyone']`
+  and one more page, `auth/central.php`, which calls `SiteAuth::handleCentral()`. `on`
+  says on which tiers; on another one the site is as it would be without. `accept`:
+  `everyone` with the privilege, only the site's own `admins`, or `nobody`.
+- **People without it** never pass the central page, and no sign-in page mentions it.
+- **Admin pages**: for someone linked, the privileges under `admin` in `roles.json`
+  wait for a passkey used on the central page within a day. `requirePrivilege()` sends
+  them for it; `can()` is false until then, and `user()['needs_passkey']` names them.
+- **Ending it**: signing out of a site ends it there. "Sign out everywhere" on the
+  central page ends every sign-in that came from it. Taking the privilege from someone
+  stops new ones; what they have open ends with that, or when its days are over.
+- Needs PHP's sodium, and all sites on one hosting account (they read each other's
+  public key and ended sign-ins in `~/.siteauth/<domain>/multisite/`).
 
 ## Not in this version
 

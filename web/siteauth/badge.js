@@ -193,7 +193,11 @@
 
   function start() {
     fetch("/auth/me.php", { credentials: "same-origin", cache: "no-store" })
-      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (r) {
+        // Multi-site login, in a browser that used it here before: fetch the sign-in, and come back to this page.
+        if (r.headers.get("X-SiteAuth-Come-Back")) return location.replace("/auth/central.php?quiet=1&next=" + encodeURIComponent(here() + location.hash));
+        return r.ok ? r.json() : null;
+      })
       .then(draw, function () {});
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);

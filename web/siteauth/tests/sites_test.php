@@ -29,8 +29,8 @@ $listed = function () { return array_column(SiteAuth::heldPrivileges(), 'key'); 
 
 // What each role grants. A change to roles.json's sites must not change this; a change to a role changes it here too.
 $grants = ['music' => ['music'], 'emorph' => ['emorph'], 'member' => ['member'], 'editor' => ['site.chat', 'site.preview'],
-           'webdev' => ['site.chat', 'site.preview', 'site.publish'],
-           'sysadmin' => ['music', 'emorph', 'member', 'site.chat', 'site.preview', 'site.publish', 'users.manage']];
+           'webdev' => ['site.chat', 'site.preview', 'site.publish'], 'multisite' => ['multisite'],
+           'sysadmin' => ['music', 'emorph', 'member', 'site.chat', 'site.preview', 'site.publish', 'users.manage', 'multisite']];
 check(array_keys($real['roles']) === array_keys($grants), 'every role is in this table');
 foreach (array_keys($real['sites']) as $domain) {
     $boot($domain, []);

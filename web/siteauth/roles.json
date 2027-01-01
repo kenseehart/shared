@@ -1,5 +1,5 @@
 {
-  "_comment": "The one role model for every Ken site. A role is a set of privileges; a person can hold several roles. sysadmin holds every privilege on every site. sites says which privileges each website uses: a site lists only its own, and only a role whose privileges are all its own (or sysadmin) can be given there. Every privilege must be on at least one site. Read by siteauth.php (A2 sites) and mirrored by host's admin Worker (admin/src/auth.js).",
+  "_comment": "The one role model for every Ken site. A role is a set of privileges; a person can hold several roles. sysadmin holds every privilege on every site. sites says which privileges each website uses: a site lists only its own, and only a role whose privileges are all its own (or sysadmin) can be given there. Every privilege must be on at least one site. admin lists the privileges that open admin pages: with multi-site login those wait for a passkey, once a day. Read by siteauth.php (A2 sites) and mirrored by host's admin Worker (admin/src/auth.js).",
   "privileges": {
     "music": "Listen to the hinarios and browse their lyrics and chords",
     "emorph": "Use the eMorph beta app (agi.green/emorph)",
@@ -7,20 +7,24 @@
     "site.chat": "Ask the site's Claude agent for changes, which it makes as a draft",
     "site.preview": "See the agent's draft before it goes live",
     "site.publish": "Publish, discard or undo the agent's drafts",
-    "users.manage": "Change who holds which role"
+    "users.manage": "Change who holds which role",
+    "multisite": "Multi-site login: sign in on one site, and the others know it"
   },
+  "admin": ["site.publish", "users.manage"],
   "roles": {
     "music": ["music"],
     "emorph": ["emorph"],
     "member": ["member"],
     "editor": ["site.chat", "site.preview"],
     "webdev": ["site.chat", "site.preview", "site.publish"],
+    "multisite": ["multisite"],
     "sysadmin": ["*"]
   },
   "sites": {
     "agi.green": ["emorph", "member", "users.manage"],
     "centerfortheholylight.org": ["music", "site.chat", "site.preview", "site.publish"],
-    "seehart.com": ["users.manage"]
+    "seehart.com": ["users.manage"],
+    "id.agi.green": ["multisite"]
   },
   "aliases": {
     "music user": "music",
