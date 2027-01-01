@@ -69,7 +69,9 @@ is one PHP file with no dependencies (PHP 7.4+).
 - **Session**: an HMAC-signed `__Host-` cookie (HTTPS only, HttpOnly,
   SameSite=Lax), 30 days (`session_days`). With `'session_renew' => true` every visit
   starts them again, at most once a day (`/auth/me.php`, which the badge asks on every
-  page): only someone away that long signs in again. The key is made on first use in
+  page): only someone away that long signs in again. Each sign-in has a number, and
+  signing out, or signing in again, marks it in `<state_dir>/ended/`, so every copy of
+  that sign-in stops working. Sessions from before this go on until they end. The key is made on first use in
   `~/.siteauth/<domain>/secret`, outside the web root, and never leaves the
   server. Roles are read from the config on every request, so removing
   someone takes effect at once.
@@ -199,6 +201,7 @@ php web/siteauth/tests/emails_test.php          # several addresses, one account
 php web/siteauth/tests/add_emails_test.php      # people add their own, over HTTP
 php web/siteauth/tests/sites_test.php           # which site uses and lists what
 php web/siteauth/tests/renew_test.php           # a visit starts the days again (session_renew)
+php web/siteauth/tests/ended_test.php           # signing out ends a sign-in on the server
 php web/siteauth/tests/codes_test.php           # the limits on codes, also for many requests at once
 php web/siteauth/tests/mail_test.php            # the headers of the mail with a code
 php web/siteauth/tests/passkey_google_test.php
@@ -207,7 +210,7 @@ php web/siteauth/tests/passkey_google_test.php
 ## Not in this version
 
 A page for a sysadmin to add people (today it is an edit to the config and a
-push), revoking one session without removing the person, and reading the
+push), a list of one's sign-ins in other browsers, and reading the
 people from `sites.yaml` directly (the next step: a Sites workflow step that
 writes `~/.siteauth/users.json` on A2 from `sites.yaml`, so one list feeds
 both the PHP sign-in and the admin chat).

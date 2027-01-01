@@ -49,6 +49,8 @@ final class SiteAuth
     private static $secret = null;
     /** @var array|null|false  false = not looked up yet */
     private static $user = false;
+    /** @var string|null  why a session that was sent doesn't count: 'ended', or 'unknown' when that can't be looked up */
+    private static $why = null;
 
     // ------------------------------------------------------------------
     // Setup
@@ -126,6 +128,7 @@ final class SiteAuth
             self::$cfg['google'] = is_array($g) ? $g : [];
         }
         self::$user = false;
+        self::$why = null;
     }
 
     private static function homeDir()
@@ -258,7 +261,7 @@ final class SiteAuth
             throw new SiteAuthError("siteauth cannot create its state directory");
         }
         @chmod($dir, 0700);
-        if (!is_dir("$dir/codes")) @mkdir("$dir/codes", 0700);
+        foreach (['codes', 'ended'] as $d) if (!is_dir("$dir/$d")) @mkdir("$dir/$d", 0700);
         $file = "$dir/secret";
         $s = @file_get_contents($file);
         if ($s === false || strlen($s) < 32) {
@@ -329,11 +332,46 @@ final class SiteAuth
         return self::$user;
     }
 
-    /** The signed-in person's verified session, or null (nobody, or no longer in the config). */
+    /** The signed-in person's verified session, or null (nobody, no longer in the config, or ended). */
     private static function session()
     {
+        self::$why = null;
         $s = self::verifySession(self::cookie(self::sessionCookie()));
-        return $s !== null && self::accountOf($s['e']) !== null && self::holds($s['e'], $s['iat']) ? $s : null;
+        if ($s === null || self::accountOf($s['e']) === null || !self::holds($s['e'], $s['iat'])) return null;
+        self::$why = self::isMarked(self::$cfg['state_dir'] . '/ended', $s['s']);
+        return self::$why === null ? $s : null;
+    }
+
+    /**
+     * 'ended' if $name is marked in $dir, null if it isn't, 'unknown' if that can't be told: then the sign-in
+     * doesn't count, and the sign-in page says why.
+     */
+    private static function isMarked($dir, $name)
+    {
+        if (!is_dir($dir) || !is_readable($dir) || !is_executable($dir)) {
+            error_log("siteauth: cannot read $dir, so no sign-in counts");
+            return 'unknown';
+        }
+        return is_file("$dir/$name") ? 'ended' : null;
+    }
+
+    /** Marks $name in $dir until $until, and clears the marks whose time is over. A mark's file time is when it is over. */
+    private static function mark($dir, $name, $until)
+    {
+        $tmp = "$dir/." . bin2hex(random_bytes(8));
+        if (@file_put_contents($tmp, (string)self::now()) === false || !@touch($tmp, $until) || !@rename($tmp, "$dir/$name")) {
+            @unlink($tmp);
+            throw new SiteAuthError('siteauth cannot record that a sign-in ended');
+        }
+        foreach (scandir($dir) as $f) {
+            if ($f[0] !== '.' && @filemtime("$dir/$f") < self::now()) @unlink("$dir/$f");
+        }
+    }
+
+    /** What a session made from $s keeps of the sign-in itself. */
+    private static function signInOf(array $s)
+    {
+        return array_intersect_key($s, ['s' => 1, 'at' => 1, 'pk' => 1]);
     }
 
     // ------------------------------------------------------------------
@@ -367,7 +405,7 @@ final class SiteAuth
             if (!is_string($p) || !in_array($p, $held, true)) throw new SiteAuthError("That is not a privilege you hold.");
         }
         $unlisted = array_diff(array_intersect($held, $s['off']), self::sitePrivileges());
-        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], array_merge($off, $unlisted), $s['exp'], $s['proof']), $s['exp'] - self::now());
+        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], array_merge($off, $unlisted), $s['exp'], $s['proof'], self::signInOf($s)), $s['exp'] - self::now());
         self::$user = false;
     }
 
@@ -420,18 +458,21 @@ final class SiteAuth
      * ends what it signed in to.
      * $off: the privileges this session has switched off. $exp: when it ends (default: session_days from now).
      * $proof: when a code or Google last showed that this person reads $email's mail, 0 for not in this session.
+     * $signIn: the sign-in it is from: 's' its number, by which it can be ended, 'at' when it was, 'pk' when a
+     * passkey was used here. Default: a new one, now.
      */
-    public static function makeSession($email, array $off = [], $exp = null, $proof = 0)
+    public static function makeSession($email, array $off = [], $exp = null, $proof = 0, array $signIn = [])
     {
         $now = self::now();
-        $data = ['e' => $email, 'iat' => $now, 'exp' => $exp !== null ? $exp : $now + 86400 * self::$cfg['session_days']];
+        $data = ['e' => $email, 'iat' => $now, 'exp' => $exp !== null ? $exp : $now + 86400 * self::$cfg['session_days']]
+            + $signIn + ['s' => bin2hex(random_bytes(16)), 'at' => $now];
         if ($off) $data['off'] = array_values(array_unique($off));
         if ($proof) $data['proof'] = $proof;
         $payload = self::b64(json_encode($data));
         return $payload . '.' . self::b64(hash_hmac('sha256', 'session|' . $payload, self::$secret, true));
     }
 
-    /** ['e' => email, 'iat' => when it was made, 'exp', 'off' => [privileges switched off], 'proof' => see makeSession], or null if it isn't ours or is over. */
+    /** ['e' => email, 'iat' => when it was made, 'exp', 'off' => [privileges switched off], 'proof', 's', 'at', 'pk' => see makeSession], or null if it isn't ours or is over. */
     private static function verifySession($token)
     {
         if (!$token || substr_count($token, '.') !== 1) return null;
@@ -444,7 +485,9 @@ final class SiteAuth
         $off = isset($data['off']) ? $data['off'] : [];         // sessions from before 2026-12-22 have none
         if ($email === null || !is_array($off)) return null;
         $proof = isset($data['proof']) ? (int)$data['proof'] : 0;       // nor do those from before 2027-01-01 have this
-        return ['e' => $email, 'iat' => isset($data['iat']) ? (int)$data['iat'] : 0, 'exp' => $data['exp'], 'off' => $off, 'proof' => $proof];
+        // Nor a number: what such a session is itself is its number.
+        $data += ['s' => 'old-' . substr(hash('sha256', $payload), 0, 32), 'at' => isset($data['iat']) ? (int)$data['iat'] : 0, 'pk' => 0];
+        return ['e' => $email, 'iat' => isset($data['iat']) ? (int)$data['iat'] : 0, 'exp' => $data['exp'], 'off' => $off, 'proof' => $proof] + self::signInOf($data);
     }
 
     private static function setCookie($name, $value, $maxAge)
@@ -605,20 +648,35 @@ final class SiteAuth
         $s = self::session();
         $days = 86400 * self::$cfg['session_days'];
         if ($s === null || $s['exp'] > self::now() + $days - 86400) return;
-        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], $s['off'], null, $s['proof']), $days);
+        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], $s['off'], null, $s['proof'], self::signInOf($s)), $days);
     }
 
-    /** $proof: see makeSession. */
-    private static function startSession($email, $proof)
+    /** Signs $email in, in place of whoever this browser was signed in as. $proof, $signIn: see makeSession. */
+    private static function startSession($email, $proof, array $signIn = [])
     {
-        self::setCookie(self::sessionCookie(), self::makeSession($email, [], null, $proof), 86400 * self::$cfg['session_days']);
+        self::endSession();
+        self::setCookie(self::sessionCookie(), self::makeSession($email, [], null, $proof, $signIn), 86400 * self::$cfg['session_days']);
         self::$user = false;
     }
 
+    /** Ends the sign-in this browser has, in every copy of it. */
+    private static function endSession()
+    {
+        $s = self::session();
+        if (self::$why === 'unknown') throw new SiteAuthError('siteauth cannot record that a sign-in ended');
+        if ($s === null) return;
+        self::mark(self::$cfg['state_dir'] . '/ended', $s['s'], self::now() + 86400 * (self::$cfg['session_days'] + 1));    // no copy lasts longer
+    }
+
+    /** Signs out: this browser forgets the sign-in, and the server ends it, so a copy of it stops working too. */
     public static function signOut()
     {
-        self::setCookie(self::sessionCookie(), '', 0);
-        self::$user = null;
+        try {
+            self::endSession();
+        } finally {
+            self::setCookie(self::sessionCookie(), '', 0);
+            self::$user = null;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -934,6 +992,7 @@ final class SiteAuth
         }
 
         $u = self::user();
+        if (self::$why === 'unknown') $msg = "This site can't check sign-ins just now, so nobody is signed in: something is wrong on its side. Please try again later.";
         $who = $u ? '<p class="who">Signed in as <b>' . self::h($u['email']) . '</b>'
             . ($u['signed_in_with'] !== $u['email'] ? ', with ' . self::h($u['signed_in_with']) : '') . ' (' . self::h(implode(', ', $u['roles']) . ' on ' . self::$cfg['domain'])
             . '). <a href="logout.php">Sign out</a></p>' : '';
@@ -979,7 +1038,14 @@ final class SiteAuth
     public static function handleLogout()
     {
         self::noStore();
-        self::signOut();
+        try {
+            self::signOut();
+        } catch (SiteAuthError $e) {
+            error_log('siteauth: ' . $e->getMessage());
+            http_response_code(500);
+            self::page('Signed out', "<p>This browser is signed out, but the site couldn't end the sign-in on its side: something is wrong there.</p><p><a href=\"/\">Back to the site</a></p>");
+            exit;
+        }
         header('Location: /', true, 303);
         exit;
     }
@@ -1197,7 +1263,7 @@ final class SiteAuth
             if (isset($keys[$id])) { $keys[$id]['count'] = $ad['count']; $keys[$id]['used'] = $now; }
             return $keys;
         });
-        self::startSession($email, 0);                         // a passkey doesn't show who reads the mail now
+        self::startSession($email, 0, ['pk' => $now]);         // a passkey doesn't show who reads the mail now
         return $account;
     }
 
