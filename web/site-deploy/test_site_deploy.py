@@ -137,13 +137,39 @@ def test_refusals(tmp_path, server):
     # An excluded pointer is never uploaded, so it does not stop the deploy.
     assert sd.lfs_pointers(tmp_path / "l/site", ["*.png"]) == []
     assert sd.lfs_pointers(tmp_path / "l/site") == ["big.png"]
-    for bad in ("~/example.com", "/home/zillions/example.com", "../other", "a b"):
+    m = make_site(tmp_path / "x", BASIC, {"site/.DS_Store": "only what the excludes skip"})
+    with pytest.raises(sd.DeployError, match="empty"):
+        sd.deploy(m, "live", False, False)
+    with pytest.raises(sd.DeployError, match="local"):
+        sd.load_site(make_site(tmp_path / "n", BASIC.replace("local: site", "local: ''"), {"site/index.html": "hi"}))
+    for bad in ("~/example.com", "/home/zillions/example.com", "../other", "a b", "", " ", None, "/", "~", "..",
+                "./.", "./y", "y/.", "y//z", "y/../z"):
         with pytest.raises(sd.DeployError):
             sd.clean_remote(bad)
     assert sd.clean_remote("./") == "." and sd.clean_remote("y/") == "y"
     old = make_site(tmp_path / "r", BASIC + "release: tag\n", {"site/index.html": "hi"})
     with pytest.raises(sd.DeployError, match="release"):
         sd.load_site(old)
+
+
+@pytest.mark.parametrize("out, err, code, why", [
+    ("", "rrsync error: SSH_ORIGINAL_COMMAND does not run rsync", 1, None),       # what a confined key answers
+    ("site-deploy-unconfined\n", "", 0, "can run shell commands"),
+    ("", "ssh: connect to host h port 22: Connection timed out", 255, "could not tell"),
+    ("", "", 255, "could not tell"),
+])
+def test_only_a_confined_key_deploys(tmp_path, monkeypatch, out, err, code, why):
+    """Only rrsync's own refusal passes the check; no answer at all does not."""
+    monkeypatch.delenv("SITE_DEPLOY_TARGET_ROOT", raising=False)
+    (tmp_path / "key").write_text("k")
+    monkeypatch.setenv("SSH_KEY_FILE", str(tmp_path / "key"))
+    monkeypatch.setattr(sd.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, out, err))
+    site = sd.Site("example.com", False, "h", "u", [])
+    if why is None:
+        sd.Remote(site, "live")
+    else:
+        with pytest.raises(sd.DeployError, match=why):
+            sd.Remote(site, "live")
 
 
 def test_purge_urls():

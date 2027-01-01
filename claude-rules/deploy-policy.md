@@ -21,6 +21,8 @@ Every site deploys to A2 through the shared action in kenseehart/shared `web/sit
 - Never move or delete a `deploy-*` tag. No dev, stage or deploy branches.
 - `host.yaml` remotes are relative to the docroot (`.` or a folder): each tier's key is confined to
   its own folder on A2 (kenseehart/host `sites.yaml`, step `stage` and `secrets`).
+- **Except centerfortheholylight.org** (kenseehart/daime), which has its own deploy workflow, live on every
+  push to main: there the remote is `~/centerfortheholylight.org` and stays so, never `.`.
 - A failed deploy, origin check or Cloudflare purge is a failed deploy: fix the cause and re-run.
   Never work around it, and never use `rsync -a`/`-t` or the account's shared key.
 - Change the sync, the checks or the purge only in the shared action, then move each site's pin.

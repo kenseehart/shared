@@ -117,11 +117,14 @@ class Site:
 
 
 def clean_remote(remote: str) -> str:
-    r = str(remote).strip().strip("/") or "."
+    if not isinstance(remote, str) or not remote.strip():     # never read as ".", the whole docroot
+        raise DeployError(f"remote {remote!r} is empty: write '.' for the docroot itself, or the folder in it")
+    r = remote.strip().strip("/")
     if r.startswith("~") or str(remote).strip().startswith("/"):
         raise DeployError(f"remote {remote!r}: give it relative to the docroot ('.' or a folder); the key is "
                           "rrsync-confined to the docroot (kenseehart/host sites.yaml)")
-    if ".." in r.split("/") or not re.fullmatch(r"[A-Za-z0-9._/-]+", r):
+    parts = r.split("/")      # "./y", "y//z" and the like would pass for another folder than they are
+    if r != "." and {"", ".", ".."} & set(parts) or not re.fullmatch(r"[A-Za-z0-9._/-]+", r):
         raise DeployError(f"remote {remote!r} is not a plain folder inside the docroot")
     return r
 
@@ -145,6 +148,8 @@ def load_site(manifest: Path) -> Site:
         for key in ("local", "remote"):
             if key not in spec:
                 raise DeployError(f"{manifest}: a folder has no {key}:")
+        if not isinstance(spec["local"], str) or not spec["local"].strip():     # never read as the whole repo
+            raise DeployError(f"{manifest}: local {spec['local']!r} is empty: name the folder to deploy")
         local = (manifest.parent / spec["local"]).resolve()
         verify = spec.get("verify")
         if verify is None:
@@ -257,10 +262,6 @@ def lfs_pointers(folder: Path, excludes: list[str] = ()) -> list[str]:
     return bad
 
 
-def count_files(folder: Path) -> int:
-    return sum(1 for p in folder.rglob("*") if p.is_file() or p.is_symlink())
-
-
 def stage_copy(folder: Path, work: Path) -> Path:
     """The folder with stage's noindex: robots.txt replaced, the header added to .htaccess."""
     dst = work / "stage-root"
@@ -314,7 +315,8 @@ class Remote:
         self.check_confined()
 
     def check_confined(self) -> None:
-        """Refuse a key that can run a shell command: paths here are relative to an rrsync root."""
+        """Refuse a key that can run a shell command: paths here are relative to an rrsync root.
+        Only rrsync's own refusal proves that the key is confined; no answer proves nothing."""
         marker = "site-deploy-unconfined"
         proc = subprocess.run([*self.ssh.split(), f"{self.user}@{self.host}", f"echo {marker}"],
                               capture_output=True, text=True, timeout=120)
@@ -322,6 +324,9 @@ class Remote:
             raise DeployError("this deploy key can run shell commands: it is not rrsync-confined, and "
                               "'.' would be the account's home. Re-run kenseehart/host's Sites workflow "
                               "(the site needs deploy_key: own)")
+        if "does not run rsync" not in proc.stderr:
+            raise DeployError(f"could not tell whether this deploy key is rrsync-confined (ssh exit {proc.returncode}: "
+                              f"{proc.stderr.strip()[-300:] or 'no answer'}), so nothing was deployed; re-run this deploy")
 
     def dest(self, path: str) -> str:
         if self.ssh is None:
@@ -477,8 +482,9 @@ def deploy(manifest: Path, target: str, preview: bool, allow_mass_delete: bool) 
     for folder in site.folders:
         if not folder.local.is_dir():
             raise DeployError(f"local folder not found: {folder.local}")
-        if count_files(folder.local) == 0:
-            raise DeployError(f"{folder.local} is empty: refusing to deploy (and delete) nothing")
+        if not sent_files(folder.local, site.excludes):
+            raise DeployError(f"{folder.local} is empty (or everything in it is excluded): refusing to deploy "
+                              "nothing, which would delete what the server has")
         bad = lfs_pointers(folder.local, site.excludes)
         if bad:
             raise DeployError(f"Git LFS pointers, not content (check out with lfs: true): {', '.join(bad[:10])}")
