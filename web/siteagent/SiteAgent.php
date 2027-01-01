@@ -45,6 +45,7 @@ final class SiteAgent
     private $client;
     private $tree = null;
     private $trees = [];
+    private $liveHas = [];
 
     /**
      * $cfg: site_name, domain, repo ("owner/name"), site_dir (the site's folder
@@ -794,7 +795,8 @@ TXT;
      *   blocked       why it can't be done now, or null
      *   sent          ['at', 'late'] while a release is on its way, or null
      * A file goes only when every step from the live version to the test one was made here. So nothing that someone else
-     * has on the test site goes along, and what goes live is byte for byte what the test site shows.
+     * has on the test site goes along, and what goes live is byte for byte what the test site shows. An undo of something
+     * that never went live is no step: it puts back what was there, which may be someone else's.
      */
     public function waiting()
     {
@@ -808,10 +810,11 @@ TXT;
             $w['changes'] = array_column($changes, 'commit');
             return $w;
         }
+        $this->lastRelease($w['live']);
         $stage = $this->treeOf($w['stage']);
         $live = $this->treeOf($w['live']);
         $touched = [];
-        foreach (array_reverse($changes) as $c) foreach ($c['files'] as $rel => $f) $touched[$rel][] = $f + ['commit' => $c['commit']];     // newest first
+        foreach (array_reverse($changes) as $c) foreach ($c['files'] as $rel => $f) $touched[$rel][] = $f + ['commit' => $c['commit'], 'undoes' => $c['undoes']];     // newest first
         $foreign = [];
         foreach ($touched as $rel => $steps) {
             $to = $stage[$rel]['sha'] ?? null;
@@ -820,11 +823,24 @@ TXT;
             // from the test site's version back: the newest steps may not be on it yet
             $first = array_search($to, array_column($steps, 'after'), true);
             $at = $to;
+            $ours = [];
+            $skip = null;       // the change that the undo just passed took back
             foreach (array_slice($steps, (int)$first) as $f) {
-                if ($at === $from || $f['after'] === $from) break;      // that one is live, and what came before it
-                $w['changes'][$f['commit']] = true;
+                if ($skip !== null) {
+                    if ($f['commit'] === $skip) $skip = null;
+                    continue;
+                }
+                if ($at === $from) break;
+                if ($f['undoes'] !== null && $f['after'] === $at && !$this->isLive($f['undoes'], $w['live'])) {
+                    $skip = $f['undoes'];
+                    continue;
+                }
+                if ($f['after'] === $from) break;       // that one is live, and what came before it
+                $ours[$f['commit']] = true;
                 if ($f['after'] === $at) $at = $f['before'];
             }
+            if (!$ours && $skip === null) continue;     // it differs by someone else's work alone
+            $w['changes'] += $ours;
             $w['files'][$rel] = $to;
             if ($at !== $from) $foreign[] = "/$rel";
         }
@@ -834,10 +850,34 @@ TXT;
         if ($foreign) {
             $w['blocked'] = implode(', ', $foreign) . (count($foreign) > 1 ? ' also have' : ' also has') . " changes on the test site that weren't made on this page, and Publish sends only what was. Ask {$site['ask']} to release those first.";
         }
-        $last = $this->shared('releases', []);
-        $last = end($last);
-        if ($last && $last['base'] === $w['live']) $w['sent'] = ['at' => $last['at'], 'late' => $this->now() - $last['at'] > self::RELEASE_SECONDS];
+        $last = $this->lastRelease($w['live']);
+        if ($last && $last['base'] === $w['live'] && empty($last['arrived'])) $w['sent'] = ['at' => $last['at'], 'late' => $this->now() - $last['at'] > self::RELEASE_SECONDS];
         return $w;
+    }
+
+    /** The newest release made here, or null. Remembers that it arrived, so that one which is taken back later isn't taken for one on its way. */
+    private function lastRelease($live)
+    {
+        $d = $this->shared('releases', []);
+        $last = end($d);
+        if ($last && $last['commit'] === $live && empty($last['arrived'])) {
+            $now = $this->now();
+            $this->shared('releases', [], function ($d) use ($live, $now) {
+                foreach ($d as $i => $r) if ($r['commit'] === $live && empty($r['arrived'])) $d[$i]['arrived'] = $now;
+                return $d;
+            });
+        }
+        return $last ?: null;
+    }
+
+    /** Whether a change is in the live version. One that was published here stands on the test site's version that it was published from. */
+    private function isLive($commit, $live)
+    {
+        foreach ($this->shared('releases', []) as $r) if ($r['commit'] === $live) $live = $r['stage'];
+        if (isset($this->liveHas["$commit $live"])) return $this->liveHas["$commit $live"];
+        list($st, $cmp) = $this->gh('GET', "/compare/$commit...$live", null);
+        if ($st !== 200) throw new SiteAgentError("Couldn't ask GitHub what is live (HTTP $st).");
+        return $this->liveHas["$commit $live"] = in_array($cmp['status'], ['ahead', 'identical'], true);
     }
 
     /** Puts what waits on the live site, if the test site is still the one the person looked at ($stage). Returns the view. */

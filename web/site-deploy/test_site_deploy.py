@@ -296,6 +296,40 @@ def test_content_release(tmp_path, monkeypatch):
         check(said, edits)
 
 
+def test_a_publish_never_takes_a_release_back(tmp_path, monkeypatch):
+    """One that waited while another release or a rollback went live is refused; a rollback to it is not."""
+    repo = tmp_path / "repo"
+    m = make_site(repo, BASIC, {"site/index.html": "1", "site/webdev/lib/built.json": "{}"})
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    for k, v in {"user.name": "t", "user.email": "t@t"}.items():
+        git(repo, "config", k, v)
+    for n in ("one", "two"):
+        (repo / "site/index.html").write_text(n)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", n)
+    base, sha = git(repo, "rev-parse", "HEAD^"), git(repo, "rev-parse", "HEAD")
+    monkeypatch.chdir(repo)
+    server = tmp_path / "server"
+    monkeypatch.setenv("SITE_DEPLOY_TARGET_ROOT", str(server))
+    monkeypatch.setenv("CONTENT_RELEASES", "true")
+    monkeypatch.delenv("ROLLBACK_TAG", raising=False)
+    monkeypatch.setattr(sd, "check_ref", lambda *a: sha)
+    monkeypatch.setattr(sd, "on_main", lambda c: False)
+    stamp = server / "webdev/lib/built.json"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text('{"commit": "' + "f" * 40 + '"}')
+    with pytest.raises(sd.DeployError, match="another release came first"):
+        sd.deploy(m, "live", False, False)
+    assert not (server / "index.html").exists()
+    for live in (base, sha):
+        stamp.write_text('{"commit": "' + live + '"}')
+        sd.deploy(m, "live", False, False)
+        assert (server / "index.html").read_text() == "two"
+    stamp.write_text('{"commit": "' + "f" * 40 + '"}')
+    monkeypatch.setenv("ROLLBACK_TAG", "deploy-20270101-0001")
+    sd.deploy(m, "live", False, False)
+
+
 def test_main_arguments():
     assert sd.main(["host.yaml"]) == 2
     assert sd.main(["host.yaml", "--target=prod"]) == 2

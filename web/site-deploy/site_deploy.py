@@ -80,6 +80,7 @@ import yaml
 
 # Written on the server by cPanel, AutoSSL and PHP: never deleted or replaced by a deploy.
 PROTECT = ["P /.well-known/***", "P error_log", "P /.user.ini", "P /php.ini", "P /.ftpquota", "P /cgi-bin/***"]
+LIVE_VERSION = "webdev/lib/built.json"     # what web/siteagent/install writes: the commit the live site was built from
 LFS_MAGIC = b"version https://git-lfs.github.com/spec/v1"
 ITEM = re.compile(r"^(\S{11}|\*deleting)\s+(.*)$")
 STATS_FILES = re.compile(r"^Number of files: [\d,]+(?: \((.*)\))?$", re.M)
@@ -367,11 +368,31 @@ class Remote:
             return f"{d}/"
         return f"{self.user}@{self.host}:{path}/"
 
+    def read(self, path: str) -> str:
+        """A file from the server."""
+        with tempfile.TemporaryDirectory() as tmp:
+            if self.ssh is None:
+                return (Path(self.test_root) / path).read_text()
+            proc = subprocess.run(["rsync", "-e", self.ssh, f"{self.user}@{self.host}:{path}", f"{tmp}/file"], capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise DeployError(f"could not read {path} from the server: {proc.stderr.strip()[-300:]}")
+            return (Path(tmp) / "file").read_text()
+
     def rsync(self, src: Path, path: str, extra: list[str]) -> subprocess.CompletedProcess:
         args = ["rsync", "-rlpcz", "--itemize-changes", "--stats", *extra]
         if self.ssh is not None:
             args += ["-e", self.ssh]
         return subprocess.run([*args, f"{src}/", self.dest(path)], capture_output=True, text=True)
+
+
+def check_still_live(sha: str, remote: Remote) -> None:
+    """What the agent published stands on the version that was live then. If another release or a rollback went live
+    meanwhile (this run waited for it), deploying it would take that one back: refuse. A re-run of its own is fine."""
+    base = git("rev-parse", f"{sha}^")
+    live = json.loads(remote.read(LIVE_VERSION)).get("commit")
+    if live not in (base, sha):
+        raise DeployError(f"{sha[:12]} was published on top of {base[:12]}, but the live site is {str(live)[:12]} now: "
+                          "another release came first. Nothing was deployed; press Publish again")
 
 
 def sync(site: Site, target: str, folder: Folder, remote: Remote, src: Path, preview: bool,
@@ -522,6 +543,8 @@ def deploy(manifest: Path, target: str, preview: bool, allow_mass_delete: bool) 
         if bad:
             raise DeployError(f"Git LFS pointers, not content (check out with lfs: true): {', '.join(bad[:10])}")
     remote = Remote(site, target)
+    if top and not preview and not os.environ.get("ROLLBACK_TAG") and not on_main(sha):
+        check_still_live(sha, remote)
     changed: list[tuple[Folder, str]] = []
     deleted: list[tuple[Folder, str]] = []
     synced: list[tuple[Folder, Path]] = []

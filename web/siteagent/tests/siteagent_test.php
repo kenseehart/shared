@@ -417,6 +417,56 @@ check(strpos($look()->waiting()['blocked'], '/style.css also has') === 0, 'a sty
 $built['live'] = null;
 check(strpos($look()->waiting()['blocked'], "doesn't say which version") !== false && count($look()->waiting()['changes']) === count($look()->changes()), 'a live site that does not say what it is: nothing is published, and nothing is called live');
 $no(function () use ($look) { $look()->release('x'); }, "doesn't say", 'nor by asking for it');
+// A new site each time: what Undo puts back may be someone else's, and someone else's work alone never stops the button.
+$new = function () use (&$repo, &$built, &$clock, $dir, $S) {
+    $repo = new FakeRepo(["{$S}index.html" => 'one', "{$S}terry.html" => 'terry']);
+    $built = ['stage' => 'c0', 'live' => 'c0'];
+    foreach (glob("$dir/*.json") as $f) unlink($f);
+    $clock += 5000;
+};
+$undo = function ($i = 0) use ($look, &$built, &$repo) { $look()->undo($look()->changes()[$i]['commit']); $built['stage'] = $repo->head; };
+$send = function () use ($look, &$built, &$repo) { $look()->release($look()->waiting()['stage']); $built['live'] = end($repo->tags); $look()->waiting(); };
+$new();
+$repo->push("{$S}draft.html", 'not released');
+$say('Delete the draft', [['path' => '/draft.html']]);
+$undo();
+check($look()->waiting()['files'] === [], 'an undo that puts back a page of someone else, not released, sends nothing');
+$new();
+$repo->push("{$S}index.html", 'one, with new prices');
+$say('Take the prices out', [$put('/index.html', ', with new prices', '')]);
+$undo();
+$say('More', [$put('/terry.html', 'terry', 'Terry')]);
+check(array_keys($look()->waiting()['files']) === ['terry.html'] && $look()->waiting()['blocked'] === null, 'nor their words in a page, and the rest can go');
+$say('Prices', [$put('/index.html', 'prices', 'PRICES')]);
+check(strpos($look()->waiting()['blocked'], '/index.html also has') === 0, 'a change on top of them waits for the owner');
+$undo();
+check(array_keys($look()->waiting()['files']) === ['terry.html'] && $look()->waiting()['blocked'] === null, 'until it is undone');
+$new();
+$say('Two', [$put('/index.html', 'one', 'two')]);
+$send();
+$repo->push("{$S}index.html", 'two, by someone else');
+$say('More', [$put('/terry.html', 'terry', 'Terry')]);
+check(array_keys($look()->waiting()['files']) === ['terry.html'] && $look()->waiting()['blocked'] === null, "someone else's change after one that is live stops nothing either");
+$new();
+$say('Two', [$put('/index.html', 'one', 'two')]);
+$send();
+$undo();
+check(array_keys($look()->waiting()['files']) === ['index.html'] && $look()->waiting()['blocked'] === null, 'published, then undone: the undo waits');
+$clock += 1300;
+$send();
+check($repo->commits[$built['live']]["{$S}index.html"] === 'one', 'and goes live');
+$undo(0);
+check(array_keys($look()->waiting()['files']) === ['index.html'] && $look()->waiting()['blocked'] === null, 'so does the undo of that');
+$new();
+$say('Two', [$put('/index.html', 'one', 'two')]);
+$undo();
+$undo();
+check(count($look()->waiting()['files']) === 1 && $look()->waiting()['blocked'] === null, 'undone and done again, before it was ever live: it waits once');
+$send();
+$clock += 90000;
+$built['live'] = 'c0';
+check($look()->waiting()['sent'] === null && count($look()->waiting()['files']) === 1, 'taken back by the owner a day later: not "still on its way"');
+
 try { agent($repo, [], $sent, 'a@b.c', $dir)->waiting(); check(false, 'no test site'); } catch (SiteAgentError $x) { check(true, 'a site without a test site has no second step'); }
 
 // The church site's words are as they were (Ken, 2027-01-01: this must not change it).
