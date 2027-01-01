@@ -13,7 +13,7 @@
  * (WebAuthn; add one after signing in), or Sign in with Google when the site
  * has a Google client: no passwords to keep or leak. Each way proves an email
  * address; the site's own config decides whose account that is and what it may do. An account can have
- * more than one address (more_emails): any of them signs in to it. The session is a cookie signed with a key that lives
+ * more than one address (more_emails, and with add_emails those the person added): any of them signs in to it. The session is a cookie signed with a key that lives
  * outside the web root; roles are looked up on every request, so removing
  * someone from the config takes effect at once.
  *
@@ -38,6 +38,8 @@ final class SiteAuth
     const CODE_TRIES = 5;          // wrong guesses before a code is void
     const RESEND_AFTER = 60;       // seconds between codes to one address
     const CODES_PER_HOUR = 5;
+    const PROOF_TTL = 900;         // adding or removing an address needs a code (or Google) sign-in this recent
+    const ADDED_MAX = 5;           // addresses a person can add to their account
 
     /** @var array */
     private static $cfg = null;
@@ -60,6 +62,9 @@ final class SiteAuth
      *   more_emails [email => [more addresses of the same account]] (optional). The key is the account's
      *               main address, the one in users or sysadmins: it names the account everywhere
      *               (user()['email'], and so whatever a site stores per person).
+     *   add_emails  true: signed-in people can add more addresses to their own account on the sign-in page, each
+     *               confirmed by a code mailed to it (default false). Kept in <state_dir>/added-emails.json; what
+     *               this config says about an address goes before it.
      *   state_dir   where the signing key and pending codes live; must be
      *               outside the web root (default: ~/.siteauth/<domain>)
      *   roles_file  default: roles.json next to this file
@@ -92,6 +97,7 @@ final class SiteAuth
         $config += [
             'sysadmins' => [],
             'more_emails' => [],
+            'add_emails' => false,
             'state_dir' => $home . '/.siteauth/' . $domain,
             'roles_file' => __DIR__ . '/roles.json',
             'auth_path' => '/auth',
@@ -111,8 +117,9 @@ final class SiteAuth
             throw new SiteAuthError("{$config['roles_file']} does not say which privileges $domain uses (sites)");
         }
         self::$cfg['people'] = self::people($config['users'], $config['sysadmins']);
-        self::$cfg['account_of'] = self::accounts(self::$cfg['people'], $config['more_emails']);
+        self::$cfg['listed'] = self::accounts(self::$cfg['people'], $config['more_emails']);
         self::$secret = self::loadSecret($config['state_dir']);
+        self::useAdded($config['add_emails'] ? self::readAdded() : []);
         if (self::$cfg['google'] === null) {
             $g = @file_get_contents(self::$cfg['state_dir'] . '/google.json');
             $g = $g ? json_decode($g, true) : null;
@@ -326,7 +333,7 @@ final class SiteAuth
     private static function session()
     {
         $s = self::verifySession(self::cookie(self::sessionCookie()));
-        return $s !== null && self::accountOf($s['e']) !== null ? $s : null;
+        return $s !== null && self::accountOf($s['e']) !== null && self::holds($s['e'], $s['iat']) ? $s : null;
     }
 
     // ------------------------------------------------------------------
@@ -349,7 +356,7 @@ final class SiteAuth
     /**
      * Switches off exactly $off, of this site's privileges that the signed-in person holds; every other
      * one of those is on. One they hold that this site doesn't list stays as it was, unless $off names it.
-     * Naming one they don't hold is refused. The session keeps its expiry.
+     * Naming one they don't hold is refused. The session keeps its expiry and its proof.
      */
     public static function setPrivilegesOff(array $off)
     {
@@ -360,7 +367,7 @@ final class SiteAuth
             if (!is_string($p) || !in_array($p, $held, true)) throw new SiteAuthError("That is not a privilege you hold.");
         }
         $unlisted = array_diff(array_intersect($held, $s['off']), self::sitePrivileges());
-        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], array_merge($off, $unlisted), $s['exp']), $s['exp'] - self::now());
+        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], array_merge($off, $unlisted), $s['exp'], $s['proof']), $s['exp'] - self::now());
         self::$user = false;
     }
 
@@ -412,17 +419,19 @@ final class SiteAuth
      * The session holds the address that signed in, not its account, so taking an address off an account
      * ends what it signed in to.
      * $off: the privileges this session has switched off. $exp: when it ends (default: session_days from now).
+     * $proof: when a code or Google last showed that this person reads $email's mail, 0 for not in this session.
      */
-    public static function makeSession($email, array $off = [], $exp = null)
+    public static function makeSession($email, array $off = [], $exp = null, $proof = 0)
     {
         $now = self::now();
         $data = ['e' => $email, 'iat' => $now, 'exp' => $exp !== null ? $exp : $now + 86400 * self::$cfg['session_days']];
         if ($off) $data['off'] = array_values(array_unique($off));
+        if ($proof) $data['proof'] = $proof;
         $payload = self::b64(json_encode($data));
         return $payload . '.' . self::b64(hash_hmac('sha256', 'session|' . $payload, self::$secret, true));
     }
 
-    /** ['e' => email, 'exp', 'off' => [privileges switched off]], or null if it isn't ours or is over. */
+    /** ['e' => email, 'iat' => when it was made, 'exp', 'off' => [privileges switched off], 'proof' => see makeSession], or null if it isn't ours or is over. */
     private static function verifySession($token)
     {
         if (!$token || substr_count($token, '.') !== 1) return null;
@@ -434,7 +443,8 @@ final class SiteAuth
         $email = self::normalEmail($data['e']);
         $off = isset($data['off']) ? $data['off'] : [];         // sessions from before 2026-12-22 have none
         if ($email === null || !is_array($off)) return null;
-        return ['e' => $email, 'exp' => $data['exp'], 'off' => $off];
+        $proof = isset($data['proof']) ? (int)$data['proof'] : 0;       // nor do those from before 2027-01-01 have this
+        return ['e' => $email, 'iat' => isset($data['iat']) ? (int)$data['iat'] : 0, 'exp' => $data['exp'], 'off' => $off, 'proof' => $proof];
     }
 
     private static function setCookie($name, $value, $maxAge)
@@ -468,25 +478,35 @@ final class SiteAuth
         return is_array($rec) ? $rec + ['sent' => []] : ['sent' => []];
     }
 
+    /** A guess that isn't counted must not be answered, so a write that fails (a full disk) is an error. */
     private static function writeCode($email, array $rec)
     {
-        $file = self::codeFile($email);
+        self::writeJson(self::codeFile($email), $rec, 'its codes');
+    }
+
+    /** All of it or nothing: written beside the file, then put in its place. */
+    private static function writeJson($file, array $data, $what)
+    {
         $tmp = $file . '.' . bin2hex(random_bytes(4));
-        $text = json_encode($rec);
-        // A guess that isn't counted must not be answered, so a write that fails (a full disk) is an error.
+        $text = json_encode($data);
         if (@file_put_contents($tmp, $text) !== strlen($text) || !chmod($tmp, 0600) || !@rename($tmp, $file)) {
             @unlink($tmp);
-            throw new SiteAuthError('siteauth cannot write its codes');
+            throw new SiteAuthError("siteauth cannot write $what");
         }
     }
 
     /** $fn(the record of $email's code), one request at a time: guesses sent together are counted one by one. */
     private static function withCode($email, callable $fn)
     {
-        $lock = @fopen(self::codeFile($email) . '.lock', 'c');
-        if (!$lock || !flock($lock, LOCK_EX)) throw new SiteAuthError('siteauth cannot lock its codes');
+        return self::locked(self::codeFile($email), 'its codes', function () use ($email, $fn) { return $fn(self::readCode($email)); });
+    }
+
+    private static function locked($file, $what, callable $fn)
+    {
+        $lock = @fopen("$file.lock", 'c');
+        if (!$lock || !flock($lock, LOCK_EX)) throw new SiteAuthError("siteauth cannot lock $what");
         try {
-            return $fn(self::readCode($email));
+            return $fn();
         } finally {
             fclose($lock);      // and unlocks it
         }
@@ -506,28 +526,57 @@ final class SiteAuth
     {
         $e = self::normalEmail($email);
         if ($e === null || self::accountOf($e) === null) return 'ignored';
-        $code = sprintf('%06d', random_int(0, 999999));
-        $answer = self::withCode($e, function ($rec) use ($e, $code) {
-            $now = self::now();
-            $recent = array_values(array_filter($rec['sent'], function ($t) use ($now) { return $t > $now - 3600; }));
-            if (($recent && max($recent) > $now - self::RESEND_AFTER) || count($recent) >= self::CODES_PER_HOUR) return 'wait';
-            $recent[] = $now;
-            self::writeCode($e, ['hash' => self::codeHash($e, $code), 'exp' => $now + self::CODE_TTL, 'tries' => 0, 'sent' => $recent]);
-            return 'sent';
-        });
-        if ($answer !== 'sent') return $answer;
+        $code = self::newCode();
+        if (!self::keepCode($e, self::codeHash($e, $code))) return 'wait';
 
         $site = self::$cfg['site_name'];
         $subject = "$code is your sign-in code for $site";
         $body = "Your sign-in code for $site is:\n\n    $code\n\n"
               . "It works for 10 minutes. If you didn't ask for it, ignore this email.\n";
+        return self::mailTo($e, $subject, $body) ? 'sent' : 'failed';
+    }
+
+    private static function newCode() { return sprintf('%06d', random_int(0, 999999)); }
+
+    /** Makes $hash the code that counts for $key (an address, or addKey()), within the limits; false if it's too soon. $more: kept with it. */
+    private static function keepCode($key, $hash, array $more = [])
+    {
+        return self::withCode($key, function ($rec) use ($key, $hash, $more) {
+            $now = self::now();
+            $recent = array_values(array_filter($rec['sent'], function ($t) use ($now) { return $t > $now - 3600; }));
+            if (($recent && max($recent) > $now - self::RESEND_AFTER) || count($recent) >= self::CODES_PER_HOUR) return false;
+            $recent[] = $now;
+            self::writeCode($key, $more + ['hash' => $hash, 'exp' => $now + self::CODE_TTL, 'tries' => 0, 'sent' => $recent]);
+            return true;
+        });
+    }
+
+    /** The record of $key's code if $code is it, which uses it up; null otherwise. */
+    private static function takeCode($key, $code)
+    {
+        $code = preg_replace('/\D/', '', (string)$code);
+        if (strlen($code) !== 6) return null;
+        return self::withCode($key, function ($rec) use ($key, $code) {
+            if (empty($rec['hash']) || $rec['exp'] < self::now() || $rec['tries'] >= self::CODE_TRIES) return null;
+            $rec['tries']++;                            // counted before it is compared, so no guess goes uncounted
+            self::writeCode($key, $rec);
+            if (!hash_equals($rec['hash'], self::codeHash($key, $code))) return null;
+            unset($rec['hash']);                        // a code works once
+            self::writeCode($key, $rec);
+            return $rec;
+        });
+    }
+
+    private static function mailTo($to, $subject, $body)
+    {
+        $site = self::$cfg['site_name'];
         $mailer = self::$cfg['mailer'];
-        if ($mailer) return $mailer($e, $subject, $body) ? 'sent' : 'failed';
+        if ($mailer) return (bool)$mailer($to, $subject, $body);
         $from = self::$cfg['mail_from'];
         // The web host adds no Message-ID, and Gmail refuses mail that has none.
         $id = bin2hex(random_bytes(16)) . '@' . self::$cfg['domain'];
         $headers = "From: " . self::mimeName($site) . " <$from>\r\nMessage-ID: <$id>\r\nContent-Type: text/plain; charset=UTF-8\r\nAuto-Submitted: auto-generated";
-        return mail($e, self::mimeName($subject), $body, $headers) ? 'sent' : 'failed';
+        return mail($to, self::mimeName($subject), $body, $headers);
     }
 
     private static function mimeName($s)
@@ -539,19 +588,9 @@ final class SiteAuth
     public static function verifyCode($email, $code)
     {
         $e = self::normalEmail($email);
-        $code = preg_replace('/\D/', '', (string)$code);
-        if ($e === null || strlen($code) !== 6 || self::accountOf($e) === null) return false;
-        $ok = self::withCode($e, function ($rec) use ($e, $code) {
-            if (empty($rec['hash']) || $rec['exp'] < self::now() || $rec['tries'] >= self::CODE_TRIES) return false;
-            $rec['tries']++;                            // counted before it is compared, so no guess goes uncounted
-            self::writeCode($e, $rec);
-            if (!hash_equals($rec['hash'], self::codeHash($e, $code))) return false;
-            unset($rec['hash']);                        // a code works once
-            self::writeCode($e, $rec);
-            return true;
-        });
-        if ($ok) self::startSession($e);
-        return $ok;
+        if ($e === null || self::accountOf($e) === null || self::takeCode($e, $code) === null) return false;
+        self::startSession($e, self::now());
+        return true;
     }
 
     /**
@@ -566,12 +605,13 @@ final class SiteAuth
         $s = self::session();
         $days = 86400 * self::$cfg['session_days'];
         if ($s === null || $s['exp'] > self::now() + $days - 86400) return;
-        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], $s['off']), $days);
+        self::setCookie(self::sessionCookie(), self::makeSession($s['e'], $s['off'], null, $s['proof']), $days);
     }
 
-    private static function startSession($email)
+    /** $proof: see makeSession. */
+    private static function startSession($email, $proof)
     {
-        self::setCookie(self::sessionCookie(), self::makeSession($email), 86400 * self::$cfg['session_days']);
+        self::setCookie(self::sessionCookie(), self::makeSession($email, [], null, $proof), 86400 * self::$cfg['session_days']);
         self::$user = false;
     }
 
@@ -579,6 +619,227 @@ final class SiteAuth
     {
         self::setCookie(self::sessionCookie(), '', 0);
         self::$user = null;
+    }
+
+    // ------------------------------------------------------------------
+    // Addresses a person adds to their own account (add_emails). Kept in <state_dir>/added-emails.json:
+    // address => {account: its main address then, or null once it is removed, at: when that was}. One that the
+    // config lists goes by the config, and one whose account isn't here any more counts for nothing until it is
+    // back. A sign-in or passkey from before an address was last added or removed stays ended, whoever has it next.
+
+    private static function addedFile() { return self::$cfg['state_dir'] . '/added-emails.json'; }
+
+    /** A damaged file is an error: read as no list, the next address added would lose everyone's. */
+    private static function readAdded()
+    {
+        $file = self::addedFile();
+        if (!file_exists($file)) return [];
+        $list = json_decode((string)@file_get_contents($file), true);
+        if (!is_array($list)) throw new SiteAuthError('siteauth cannot read ' . basename($file) . ': fix it or move it away');
+        foreach ($list as $e => $a) {
+            if (self::normalEmail($e) !== $e || !is_array($a) || !isset($a['at']) || !array_key_exists('account', $a)
+                || !is_int($a['at']) || ($a['account'] !== null && !is_string($a['account']))) {
+                throw new SiteAuthError(basename($file) . ' has an entry that is not an added address');
+            }
+        }
+        return $list;
+    }
+
+    /** Every address that signs in => its account: the config's, then those of $added it leaves free. */
+    private static function withAdded(array $added)
+    {
+        $listed = self::$cfg['listed'];
+        $of = $listed;
+        foreach ($added as $e => $a) {
+            if (!isset($listed[$e]) && $a['account'] !== null && isset($listed[$a['account']])) $of[$e] = $listed[$a['account']];
+        }
+        return $of;
+    }
+
+    /** Does something $email got at $when still count? */
+    private static function holds($email, $when)
+    {
+        return !isset(self::$cfg['added'][$email]) || $when > self::$cfg['added'][$email]['at'];
+    }
+
+    private static function useAdded(array $added)
+    {
+        self::$cfg['added'] = $added;
+        self::$cfg['account_of'] = self::withAdded($added);
+        self::$user = false;
+    }
+
+    /** $fn(the list): the new list. One request at a time. */
+    private static function changeAdded(callable $fn)
+    {
+        self::locked(self::addedFile(), 'the added addresses', function () use ($fn) {
+            $new = $fn(self::readAdded());
+            self::writeJson(self::addedFile(), $new, 'the added addresses');
+            self::useAdded($new);
+        });
+    }
+
+    /** The addresses that $account's person added and that sign in to it: [address => when]. */
+    public static function addedEmails($account)
+    {
+        $out = [];
+        foreach (self::$cfg['added'] as $e => $a) {
+            if (!isset(self::$cfg['listed'][$e]) && self::accountOf($e) === $account) $out[$e] = $a['at'];
+        }
+        return $out;
+    }
+
+    /** Did a code or Google show, in the last 15 minutes, that the signed-in person reads the account's mail? */
+    public static function provenRecently()
+    {
+        $s = self::session();
+        return $s !== null && $s['proof'] > self::now() - self::PROOF_TTL;
+    }
+
+    private static function mayChangeEmails()
+    {
+        if (!self::$cfg['add_emails']) throw new SiteAuthError("This site doesn't let you change your addresses here.");
+        $u = self::user();
+        if ($u === null) throw new SiteAuthError('Sign in first.');
+        if (!self::provenRecently()) throw new SiteAuthError("First show that it's you, with a code.");
+        return $u['email'];
+    }
+
+    // Not an address, so it is never the same as one's sign-in code. One per account: the limits count all it asks for.
+    private static function addKey($account) { return "add $account"; }
+
+    /**
+     * Mails $email a code that adds it to the signed-in person's account (confirmEmail). Returns 'sent', 'wait' or 'failed'.
+     * An address that is someone else's here is told so by mail and gets no code. The person asking gets the
+     * same answer as for any other, since anything else would tell who has an account here.
+     */
+    public static function addEmail($email)
+    {
+        $account = self::mayChangeEmails();
+        $e = self::normalEmail($email);
+        if ($e === null || strlen($e) > 254) throw new SiteAuthError('That is not an email address.');
+        if (self::accountOf($e) === $account) throw new SiteAuthError("$e already signs in to your account.");
+        if (count(self::addedEmails($account)) >= self::ADDED_MAX) throw new SiteAuthError('You can add ' . self::ADDED_MAX . ' addresses. Remove one first.');
+        $key = self::addKey($account);
+        $code = self::newCode();
+        $free = self::accountOf($e) === null;
+        if (!self::keepCode($key, $free ? self::codeHash($key, $code) : bin2hex(random_bytes(32)), ['email' => $e])) return 'wait';
+        $site = self::$cfg['site_name'];
+        $sent = $free
+            ? self::mailTo($e, "$code is your code to add this address at $site",
+                "Someone with an account at $site asked to add this email address to it. If that was you, type this code on the page where you asked:\n\n    $code\n\n"
+                . "It works for 10 minutes. If it wasn't you, ignore this email and give the code to no one.\n")
+            : self::mailTo($e, "This address already has an account at $site",
+                "Someone with an account at $site asked to add this email address to it. It already signs in to an account there, so nothing was changed.\n\n"
+                . "If that was you: an address can be on one account only. If it wasn't, you can ignore this email.\n");
+        return $sent ? 'sent' : 'failed';
+    }
+
+    /** The address that waits for its code, or null. */
+    private static function pendingEmail($account)
+    {
+        $rec = self::readCode(self::addKey($account));
+        return !empty($rec['hash']) && $rec['exp'] >= self::now() ? $rec['email'] : null;
+    }
+
+    /** Adds the address that addEmail mailed, if $code is right; returns it, or null. The main address is told first. */
+    public static function confirmEmail($code)
+    {
+        if (!self::$cfg['add_emails']) throw new SiteAuthError("This site doesn't let you change your addresses here.");
+        $u = self::user();
+        if ($u === null) throw new SiteAuthError('Sign in first.');
+        $account = $u['email'];
+        $rec = self::takeCode(self::addKey($account), $code);
+        if ($rec === null) return null;
+        $e = $rec['email'];
+        self::changeAdded(function ($list) use ($e, $account) {
+            self::useAdded($list);                      // as it is now, with what others added meanwhile
+            if (self::accountOf($e) !== null) throw new SiteAuthError("$e already signs in to an account here.");
+            if (count(self::addedEmails($account)) >= self::ADDED_MAX) throw new SiteAuthError('You can add ' . self::ADDED_MAX . ' addresses. Remove one first.');
+            self::tellMain($account, "$e was added to your account", "$e was added to your account. From now on it signs in to it too.");
+            $list[$e] = ['account' => $account, 'at' => self::now()];
+            return $list;
+        });
+        return $e;
+    }
+
+    /** Takes an address the signed-in person added off their account; what it signed in to ends at once. */
+    public static function removeEmail($email)
+    {
+        self::dropAddedEmail(self::mayChangeEmails(), $email);
+    }
+
+    /** The same for a site's own admin page. It checks no one's rights: the page must. */
+    public static function dropAddedEmail($account, $email)
+    {
+        $e = self::normalEmail($email);
+        self::changeAdded(function ($list) use ($e, $account) {
+            self::useAdded($list);
+            if ($e === null || !isset(self::addedEmails($account)[$e])) throw new SiteAuthError('That is not an address added to this account.');
+            self::tellMain($account, "$e was removed from your account", "$e was removed from your account. It no longer signs in to it.");
+            $list[$e] = ['account' => null, 'at' => self::now()];
+            return $list;
+        });
+    }
+
+    /** No change goes untold: if the mail can't be sent, nothing is changed. */
+    private static function tellMain($account, $subject, $what)
+    {
+        $site = self::$cfg['site_name'];
+        $url = 'https://' . self::siteHost() . self::$cfg['auth_path'] . '/';
+        if (!self::mailTo($account, "$site: $subject", "$what\n\nIf this was you, there is nothing to do. If it wasn't, sign in at $url with this address, "
+            . "and look at the addresses and passkeys listed there: remove any that isn't yours.\n")) {
+            throw new SiteAuthError("Nothing was changed: the notice to $account could not be sent. Please try again later.");
+        }
+    }
+
+    /** The address forms on the sign-in page: does what they ask and returns what to say. */
+    private static function emailsForm($do)
+    {
+        if ($do === 'add') {
+            $e = isset($_POST['address']) ? (string)$_POST['address'] : '';
+            $answer = self::addEmail($e);
+            if ($answer === 'wait') return 'You can ask for one code a minute and five an hour. Please wait, then ask again.';
+            if ($answer === 'failed') throw new SiteAuthError('The email could not be sent. Please try again later.');
+            return 'An email is on its way to ' . trim($e) . '. Type the code in it below.';
+        }
+        if ($do === 'confirm') {
+            $e = self::confirmEmail(isset($_POST['number']) ? $_POST['number'] : '');
+            return $e === null ? "That code didn't work. Check the newest email, or ask for a new code." : "$e now signs in to your account.";
+        }
+        if ($do === 'remove') {
+            $e = isset($_POST['address']) ? (string)$_POST['address'] : '';
+            self::removeEmail($e);
+            return "$e no longer signs in to your account.";
+        }
+        throw new SiteAuthError('Unknown request.');
+    }
+
+    private static function emailSection(array $u, $csrf, $hidden)
+    {
+        if (!self::$cfg['add_emails']) return '';
+        $account = $u['email'];
+        $added = self::addedEmails($account);
+        $proven = self::provenRecently();
+        $rows = '';
+        foreach (self::$cfg['account_of'] as $e => $of) {
+            if ($of !== $account) continue;
+            $rows .= '<li>' . self::h($e) . ($e === $account ? ' <span class="muted">main address</span>' : '')
+                . ($proven && isset($added[$e]) ? ' <form method="post" class="inline">' . $hidden . '<input type="hidden" name="emails" value="remove"><input type="hidden" name="address" value="'
+                    . self::h($e) . '"><button class="quiet">Remove</button></form>' : '') . '</li>';
+        }
+        $pending = self::pendingEmail($account);
+        $form = $pending === null ? '' : '<form method="post">' . $hidden . '<input type="hidden" name="emails" value="confirm"><label>Code sent to ' . self::h($pending)
+            . '<input name="number" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" required></label><button>Add this address</button></form>';
+        if ($proven) {
+            $form .= '<form method="post">' . $hidden . '<input type="hidden" name="emails" value="add"><label>' . ($pending === null ? 'Add an address' : 'Or a new code, for this or another address')
+                . '<input type="email" name="address" autocomplete="off" maxlength="254" required></label><button>Send it a code</button></form>';
+        } else {
+            $me = self::h($u['signed_in_with']);            // an ordinary sign-in again, which comes back here
+            $form .= '<form method="post"><input type="hidden" name="csrf" value="' . self::h($csrf) . '"><input type="hidden" name="next" value="' . self::h(self::$cfg['auth_path']) . '/#emails">'
+                . '<input type="hidden" name="email" value="' . $me . '"><p class="muted">To add or remove an address, first show that it\'s you, with a code sent to ' . $me . '.</p><button>Send me a code</button></form>';
+        }
+        return '<h2 id="emails">Your email addresses</h2><p class="muted">Each of these signs you in to this same account.</p><ul class="keys">' . $rows . '</ul>' . $form;
     }
 
     // ------------------------------------------------------------------
@@ -641,6 +902,12 @@ final class SiteAuth
                 } catch (SiteAuthError $e) {
                     $msg = $e->getMessage();
                 }
+            } elseif (isset($_POST['emails'])) {            // the account's own addresses
+                try {
+                    $msg = self::emailsForm($_POST['emails']);
+                } catch (SiteAuthError $e) {
+                    $msg = $e->getMessage();
+                }
             } elseif (isset($_POST['code'])) {
                 $email = (string)$_POST['email'];
                 $step = 'code';
@@ -686,7 +953,7 @@ final class SiteAuth
                 . (self::googleReady() ? '<a class="google" href="google.php?next=' . self::h(rawurlencode($next)) . '">Sign in with Google</a>' : '')
                 . '</div><p class="or">or get a code by email</p>';
         }
-        $keys = $u ? self::privilegeSection($hidden) . self::passkeySection($u['email']) : '';
+        $keys = $u ? self::privilegeSection($hidden) . self::emailSection($u, $csrf, $hidden) . self::passkeySection($u['email']) : '';
         if ($step === 'email') {
             $form = $other . '<form method="post">' . $hidden
                 . '<label>Email<input type="email" name="email" autocomplete="email" required autofocus value="' . self::h($email) . '"></label>'
@@ -698,7 +965,7 @@ final class SiteAuth
                 . '<form method="post">' . $hidden . '<input type="hidden" name="email" value="' . self::h($email) . '"><button class="quiet">Send a new code</button></form>'
                 . '<p><a href="?next=' . self::h(rawurlencode($next)) . '">Use another address</a></p>';
         }
-        self::page($u ? 'Your sign-in' : 'Sign in', $who . ($msg ? '<p class="msg">' . self::h($msg) . '</p>' : '') . ($u ? $keys : $form)
+        self::page($u ? 'Your sign-in' : 'Sign in', $who . ($msg ? '<p class="msg">' . self::h($msg) . '</p>' : '') . ($u && $step === 'email' ? $keys : $form)
             . '<script>' . self::passkeyJs($csrf, $next) . '</script>');
     }
 
@@ -828,7 +1095,7 @@ final class SiteAuth
     {
         $account = self::accountOf($email);
         if ($account === null) return [];
-        return array_filter(self::passkeys(), function ($k) use ($account) { return self::accountOf($k['email']) === $account; });
+        return array_filter(self::passkeys(), function ($k) use ($account) { return self::accountOf($k['email']) === $account && self::holds($k['email'], $k['added']); });
     }
 
     private static function userHandle($email)
@@ -924,13 +1191,13 @@ final class SiteAuth
         if (($k['count'] > 0 || $ad['count'] > 0) && $ad['count'] <= $k['count']) throw new SiteAuthError('This passkey looks copied, so it was refused.');
         $email = $k['email'];
         $account = self::accountOf($email);
-        if ($account === null) throw new SiteAuthError('That address has no access here now.');
+        if ($account === null || !self::holds($email, $k['added'])) throw new SiteAuthError('That address has no access here now.');
         $now = self::now();
         self::passkeys(function ($keys) use ($id, $ad, $now) {
             if (isset($keys[$id])) { $keys[$id]['count'] = $ad['count']; $keys[$id]['used'] = $now; }
             return $keys;
         });
-        self::startSession($email);
+        self::startSession($email, 0);                         // a passkey doesn't show who reads the mail now
         return $account;
     }
 
@@ -1209,7 +1476,7 @@ JS;
         if ($verified !== true && $verified !== 'true') return 'google-unverified';
         $email = self::normalEmail($claims['email'] ?? '');
         if ($email === null || self::accountOf($email) === null) return 'google-noaccess';
-        self::startSession($email);
+        self::startSession($email, self::now());
         return 'ok';
     }
 
@@ -1325,7 +1592,7 @@ JS;
             . 'label.check{display:flex;gap:.6rem;align-items:baseline;margin:.5rem 0}label.check input{display:inline-block;width:auto;flex:none;margin:0}'
             . 'button{font:inherit;padding:.55rem 1.1rem;border-radius:6px;border:0;background:var(--accent);color:var(--bg);cursor:pointer;margin:.3rem 0}'
             . 'button.quiet{background:transparent;color:var(--accent);padding-left:0}a{color:var(--accent)}.msg,.who,.muted{color:var(--muted)}'
-            . 'h2{font-weight:normal;font-size:1.2rem;margin:1.8rem 0 .3rem}.keys{padding-left:1.1rem}.keys li{margin:.4rem 0}'
+            . 'h2{font-weight:normal;font-size:1.2rem;margin:1.8rem 0 .3rem}.keys{padding-left:1.1rem}.keys li{margin:.4rem 0;overflow-wrap:anywhere}form.inline{display:inline}'
             . '.ways{display:flex;flex-direction:column;gap:.5rem;margin:1rem 0}.ways button,.ways a.google{display:block;text-align:center;width:100%;box-sizing:border-box}'
             . 'a.google{padding:.55rem 1.1rem;border-radius:6px;border:1px solid var(--line);text-decoration:none;color:var(--fg)}'
             . '.or{color:var(--muted);text-align:center;font-size:.9rem;margin:1.2rem 0 0}'

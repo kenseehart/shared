@@ -220,6 +220,40 @@ SiteAuth::passkeyOp(['op' => 'remove', 'id' => b64u($b->credId)]);
 check(array_keys(SiteAuth::passkeysOf('singer@example.org')) === $had, 'the person can, from any of their addresses');
 $config = $plain;
 
+// The same with an address the person added (add_emails). Google shows they read the mail; a passkey does not.
+$config['add_emails'] = true;
+$mailed = function () use (&$mail) { preg_match('/(\d{6})/', end($mail), $m); return $m[1]; };
+SiteAuth::boot($config);
+$signIn('singer@example.org');
+$a = new Authenticator(-7);
+SiteAuth::passkeyOp(['op' => 'register', 'credential' => $a->create(SiteAuth::passkeyOp(['op' => 'register-options'])['challenge'])]);
+SiteAuth::signOut();
+SiteAuth::passkeyOp(['op' => 'login', 'credential' => $a->get(SiteAuth::passkeyOp(['op' => 'login-options'])['challenge'])]);
+check(SiteAuth::user() !== null && !SiteAuth::provenRecently() && $fails(function () { SiteAuth::addEmail('new@home.example'); }), 'a passkey sign-in alone adds no address');
+list($r) = $googleSignIn($good);
+check($r === 'ok' && SiteAuth::provenRecently() && SiteAuth::addEmail('new@home.example') === 'sent' && SiteAuth::confirmEmail($mailed()) === 'new@home.example', 'a Google sign-in is enough');
+$clock += 120;
+$signIn('new@home.example');
+$n = new Authenticator(-7);
+SiteAuth::passkeyOp(['op' => 'register', 'credential' => $n->create(SiteAuth::passkeyOp(['op' => 'register-options'])['challenge'])]);
+$b = $n;
+$use = function ($cfg) use ($b) {
+    SiteAuth::boot($cfg);
+    return SiteAuth::passkeyOp(['op' => 'login', 'credential' => $b->get(SiteAuth::passkeyOp(['op' => 'login-options'])['challenge'])])['email'];
+};
+$clock += 120;
+check($use($config) === 'singer@example.org' && count(SiteAuth::passkeysOf('singer@example.org')) === 5, 'a passkey made with the added address signs in to the account');
+$signIn('singer@example.org');
+SiteAuth::removeEmail('new@home.example');
+check($fails(function () use ($use, $config) { $use($config); }) && count(SiteAuth::passkeysOf('singer@example.org')) === 4, 'and ends with it');
+$relisted = ['add_emails' => true, 'users' => ['new@home.example' => 'music'] + $plain['users']] + $plain;
+check($fails(function () use ($use, $relisted) { $use($relisted); }), 'also when the address gets an account of its own');
+$clock += 3600;
+SiteAuth::boot($config); $signIn('singer@example.org');
+SiteAuth::addEmail('new@home.example'); SiteAuth::confirmEmail($mailed());
+check(SiteAuth::accountOf('new@home.example') === 'singer@example.org' && $fails(function () use ($use, $config) { $use($config); }), 'also when the address is added again');
+unset($config['add_emails']);
+
 // Stage (stage.<domain>, its own state): Google and passkeys answer to the stage name; any other
 // name is the configured domain.
 $_SERVER['HTTP_HOST'] = 'stage.example.org';

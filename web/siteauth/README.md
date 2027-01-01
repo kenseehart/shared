@@ -54,7 +54,7 @@ is one PHP file with no dependencies (PHP 7.4+).
   addresses with a role get a code, and the page says the same thing either
   way. No passwords exist.
 - **Passkeys** (WebAuthn, Ken 2026-12-05). A signed-in person adds one on
-  `/auth/` (the badge's "Passkeys" item); later "Sign in with a passkey" uses
+  `/auth/` (the badge's "Your sign-in" item); later "Sign in with a passkey" uses
   it, no code. Stored per site in `~/.siteauth/<domain>/passkeys.json` (public
   key, the email it proves, signature counter); a passkey belongs to its
   domain, so each site has its own. ES256, Ed25519 and RS256; attestation is
@@ -119,7 +119,42 @@ doesn't matter which of a user's emails are selected". In a site's config:
   (`SiteAuth::boot()` in the PHP command line) before it goes out.
 - A session and a passkey remember the address they came from. Taking an
   address off an account ends both at once; the account's other addresses go on.
-- Only the config links addresses; people can't do it themselves.
+- People can add addresses themselves only where the site says so (next).
+
+### Adding your own addresses (`add_emails`)
+
+Ken, 2027-01-01: several addresses are "a feature that everybody could have".
+With `'add_emails' => true` in a site's config, `/auth/` shows a signed-in
+person the addresses of their account and lets them add up to five and remove
+those again. Without it nothing changes.
+
+- **Each address is confirmed** by a six-digit code mailed to it, typed on the
+  page that asked. It has the limits of a sign-in code, counted per account:
+  ten minutes, one use, five guesses, one a minute, five an hour.
+- **It takes a recent proof** of reading the account's mail: a sign-in by code or
+  Google in the last 15 minutes. Otherwise the page offers a code first. A
+  passkey sign-in doesn't count as that proof. The code that confirms the new
+  address then needs only the sign-in.
+- **The main address is told** of every address added or removed, and if that
+  mail can't be sent nothing is changed.
+- **An address that already signs in to another account** can't be added, and the
+  page doesn't say so: it answers as for any other. The mail to that address
+  says so instead, and has no code.
+- **Removing** an address ends its sign-ins and passkeys at once. They stay
+  ended if the address later joins an account again. The main address, and the
+  ones in the config, can't be removed here.
+- **Where it's kept:** `<state_dir>/added-emails.json`, so on the server, per
+  site, and apart for stage. It counts beside `users`, `sysadmins` and
+  `more_emails`. What those say about an address goes first, so nothing a person
+  adds can stop a site or take an address from someone who is listed. A person
+  taken off the list takes their added addresses along, and gets them back with
+  the account.
+- A damaged file is an error that stops the sign-in, never an empty list.
+- For a site's own admin page: `SiteAuth::addedEmails($account)` lists them
+  (address => when), and `SiteAuth::dropAddedEmail($account, $email)` takes one
+  off. A site that keeps more people or addresses of its own asks
+  `SiteAuth::accountOf()` before it gives an address to anyone. It should do so
+  too before it goes on honouring a token that it gave to `signed_in_with`.
 
 ### Using it on a site
 
@@ -161,6 +196,7 @@ never printed.
 php web/siteauth/tests/siteauth_test.php
 php web/siteauth/tests/privileges_test.php      # also over HTTP, on php -S
 php web/siteauth/tests/emails_test.php          # several addresses, one account
+php web/siteauth/tests/add_emails_test.php      # people add their own, over HTTP
 php web/siteauth/tests/sites_test.php           # which site uses and lists what
 php web/siteauth/tests/renew_test.php           # a visit starts the days again (session_renew)
 php web/siteauth/tests/codes_test.php           # the limits on codes, also for many requests at once

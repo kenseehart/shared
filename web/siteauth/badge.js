@@ -18,7 +18,7 @@
     { privilege: "music", label: "Hinários", href: "/hinarios/" },
     { privilege: "emorph", label: "eMorph", href: "/emorph/app/" },
     { privilege: "site.publish", label: "Webdev agent", href: "/webdev/" },
-    { privilege: null, label: "Passkeys", href: "/auth/" },
+    { privilege: null, label: "Your sign-in", href: "/auth/" },
   ];
 
   var css =
