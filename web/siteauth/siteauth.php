@@ -376,6 +376,7 @@ final class SiteAuth
         if ($s === null || self::accountOf($s['e']) === null || !self::holds($s['e'], $s['iat'])) return null;
         self::$why = self::isMarked(self::$cfg['state_dir'] . '/ended', $s['s']);
         if (self::$why === null && self::$multi) self::$why = (self::$multi)::endedWhy($s, self::accountOf($s['e']));
+        if (self::$why === null && !self::$multi && !empty($s['m'])) self::$why = 'ended';      // from multi-site login, which this site no longer takes
         return self::$why === null ? $s : null;
     }
 
@@ -1179,13 +1180,13 @@ final class SiteAuth
      * The name this request came in on: the configured domain, or its stage copy stage.<domain>
      * (kenseehart/shared web/site-deploy). Stage keeps its own state (its docroot's parent is
      * ~/stage/<domain>), so its passkeys and its Google sign-in answer to stage.<domain>. Any other
-     * name is the configured domain.
+     * name is the configured domain, except in stage's own folder, where whatever name was asked for is stage's.
      */
     public static function siteHost()
     {
         $domain = strtolower(self::$cfg['domain']);
-        $host = strtolower(preg_replace('/:\d+$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
-        return $host === 'stage.' . $domain ? $host : $domain;
+        $host = strtolower(preg_replace('/\.?(:\d*)?$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
+        return $host === 'stage.' . $domain || basename(dirname(self::homeDir())) === 'stage' ? 'stage.' . $domain : $domain;
     }
 
     /** Reads, or with $change rewrites under a lock, the passkey store. */
@@ -1255,6 +1256,8 @@ final class SiteAuth
     {
         $u = self::user();
         if (!$u) throw new SiteAuthError('Sign in first.');
+        // Multi-site login opened this: what it adds here mustn't outlast it, unless the person is shown to be here too.
+        if (!empty(self::session()['m']) && !self::provenRecently()) throw new SiteAuthError('To add a passkey here, first sign out and sign in here with a code.');
         $exclude = [];
         foreach (self::passkeysOf($u['email']) as $id => $k) $exclude[] = ['type' => 'public-key', 'id' => $id];
         return [

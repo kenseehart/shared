@@ -208,13 +208,27 @@ final class SiteAuthSite extends SiteAuthMulti
         return $l;
     }
 
+    /** False, and nothing changes, if that account or that person is linked already, to another: nobody takes another's place. */
     private static function link($account, $number)
     {
-        SiteAuth::locked(self::linksFile(), 'who is linked', function () use ($account, $number) {
-            $l = self::links();
-            if (in_array($number, $l, true)) unset($l[array_search($number, $l, true)]);    // one account here per person
+        return SiteAuth::locked(self::linksFile(), 'who is linked', function () use ($account, $number) {
+            $l = array_filter(self::links(), function ($a) { return SiteAuth::accountOf($a) === $a; }, ARRAY_FILTER_USE_KEY);
+            $has = array_search($number, $l, true);
+            if (isset($l[$account]) ? $l[$account] !== $number : $has !== false) {
+                error_log("siteauth: $account was not linked: that account or that multi-site login is linked already");
+                return false;
+            }
             $l[$account] = $number;
             SiteAuth::writeJson(self::linksFile(), $l, 'who is linked');
+            return true;
+        });
+    }
+
+    /** The central page says that this person no longer has multi-site login. */
+    private static function unlink($number)
+    {
+        SiteAuth::locked(self::linksFile(), 'who is linked', function () use ($number) {
+            SiteAuth::writeJson(self::linksFile(), array_filter(self::links(), function ($n) use ($number) { return $n !== $number; }), 'who is linked');
         });
     }
 
@@ -234,7 +248,7 @@ final class SiteAuthSite extends SiteAuthMulti
 
     public static function waiting(array $s, $account)
     {
-        if (!self::linked($account) || self::passkeyAt($s) > SiteAuth::now() - self::PASSKEY_GOOD) return [];
+        if (empty($s['m']) && !self::linked($account) || self::passkeyAt($s) > SiteAuth::now() - self::PASSKEY_GOOD) return [];
         return SiteAuth::adminPrivileges();
     }
 
@@ -247,13 +261,23 @@ final class SiteAuthSite extends SiteAuthMulti
 
     public static function comeBack($next)
     {
-        // Only a page being opened: a script's request couldn't follow.
-        if (!self::mayComeBack() || $_SERVER['REQUEST_METHOD'] !== 'GET' || ($_SERVER['HTTP_SEC_FETCH_MODE'] ?? 'navigate') !== 'navigate') return;
+        if (!self::mayComeBack() || !self::pageOpened()) return;
         self::go(self::trip($next) ?: self::signInPage('down', $next));
+    }
+
+    /** A page being opened can go on a trip. A script's request couldn't follow, and a form would lose what it holds. */
+    private static function pageOpened()
+    {
+        return $_SERVER['REQUEST_METHOD'] === 'GET' && ($_SERVER['HTTP_SEC_FETCH_MODE'] ?? 'navigate') === 'navigate';
     }
 
     public static function askPasskey($next)
     {
+        if (!self::pageOpened()) {
+            http_response_code(403);
+            SiteAuth::page('Your passkey first', '<p>Nothing was changed. This needs your passkey once a day: open the page again in a new tab, use your passkey, then come back here and repeat this.</p>');
+            exit;
+        }
         $url = self::trip($next, ['want' => 'admin']);
         if ($url) self::go($url);
         http_response_code(503);
@@ -269,7 +293,7 @@ final class SiteAuthSite extends SiteAuthMulti
         $account = SiteAuth::user()['email'];
         if ($new !== null) {
             if (!self::accepts($account)) return self::signInPage('refused', $next);
-            self::link($account, $new['n']);
+            if (!self::link($account, $new['n'])) return self::signInPage('taken', $next);
         }
         if (!self::linked($account)) return $next;
         return self::trip($next) ?: 'central.php?note=down&next=' . rawurlencode($next);
@@ -281,7 +305,7 @@ final class SiteAuthSite extends SiteAuthMulti
         if (!self::up()) return null;
         $id = bin2hex(random_bytes(16));
         $more += ['want' => 'any', 'quiet' => false, 'vouch' => null];
-        self::keep('-trip-' . substr($id, 0, 8), ['id' => $id, 'next' => $next, 'quiet' => $more['quiet'], 'vouched' => $more['vouch'] !== null], self::TRIP_TTL);
+        self::keep('-trip-' . substr($id, 0, 8), ['id' => $id, 'next' => $next, 'quiet' => $more['quiet'], 'want' => $more['want'], 'vouched' => $more['vouch'] !== null], self::TRIP_TTL);
         return self::url(self::$c['domain']) . '?' . http_build_query(['site' => SiteAuth::config('domain'), 'trip' => $id, 'want' => $more['want']]
             + ($more['vouch'] !== null ? ['vouch' => $more['vouch']] : []));
     }
@@ -310,6 +334,7 @@ final class SiteAuthSite extends SiteAuthMulti
             'down' => "Your multi-site login can't be reached just now. Sign in here with a code or passkey.",
             'link' => 'Sign in here once more. That links this site to your multi-site login, and it is the only time.',
             'refused' => "This site doesn't take a multi-site login for that account.",
+            'taken' => 'That account, or your multi-site login, is linked to another one here already. Nothing was changed.',
             'late' => "Your multi-site login didn't finish. Please try again, or sign in here.",
         ];
         return isset($m[$key]) ? $m[$key] : '';
@@ -351,6 +376,7 @@ final class SiteAuthSite extends SiteAuthMulti
         }
         if ($trip === null || !hash_equals($trip['id'], $d['trip'])) return SiteAuth::user() ? '/' : self::signInPage('late', '/');
         $next = $trip['next'];
+        if (!empty($d['gone'])) self::unlink($d['gone']);
         $u = SiteAuth::user();
         $s = SiteAuth::session();
         $justHere = $u && empty($s['m']) && max($s['proof'], $s['pk']) > SiteAuth::now() - self::TRIP_TTL;
@@ -377,7 +403,12 @@ final class SiteAuthSite extends SiteAuthMulti
             return self::signInPage('link', $next);
         }
         if (!self::accepts($account)) return self::signInPage('refused', $next);
-        if ($justHere && $u['email'] !== $account) return $next;        // who signed in here just now stays who they are
+        if ($justHere && $u['email'] !== $account) {            // who signed in here just now stays who they are
+            if ($trip['want'] !== 'admin') return $next;
+            SiteAuth::page('Someone else', '<p>You are signed in here as <b>' . SiteAuth::h($u['email']) . '</b>, but on <b>' . SiteAuth::h(self::host(self::$c['domain']))
+                . '</b> this browser is signed in as someone else, so your passkey can\'t be asked for. Sign out there first.</p>');
+            exit;
+        }
         $same = $u && $u['email'] === $account;
         SiteAuth::startSession($same ? $s['e'] : $account, $same ? $s['proof'] : 0,
             ['m' => ['n' => $d['n'], 'h' => $d['h'], 't' => $d['t'], 'pk' => $d['pk']]] + ($same ? ['pk' => $s['pk']] : []), $same ? $s['off'] : []);
@@ -441,14 +472,15 @@ final class SiteAuthCentral extends SiteAuthMulti
             SiteAuth::page('Not a sign-in', '<p>That address is not complete. <a href="/">Your sign-in</a></p>');
             exit;
         }
-        if (isset($_GET['vouch'])) self::takeVouch($site, $_GET['vouch']);
+        $gone = isset($_GET['vouch']) ? self::takeVouch($site, $_GET['vouch']) : null;
 
         $s = SiteAuth::session();
         if ($s === null || !SiteAuth::can('multisite')) {
-            if ($want === 'admin') self::passkeyPage($site);
+            if ($s !== null && !self::has(SiteAuth::user()['email'])) $gone = self::number(SiteAuth::user()['email'], $site);
+            if ($want === 'admin' && $gone === null) self::passkeyPage($site);
             $ask = bin2hex(random_bytes(16));
             self::keep('-ask', ['ask' => $ask], self::TRIP_TTL);
-            self::go(self::url($site) . '?a=' . self::signFor($site, 'answer', ['trip' => $trip, 'n' => null, 'ask' => $ask]));
+            self::go(self::url($site) . '?a=' . self::signFor($site, 'answer', ['trip' => $trip, 'n' => null, 'ask' => $ask, 'gone' => $gone]));
         }
         if ($want === 'admin' && !self::passkeyFresh($s)) self::passkeyPage($site);
         SiteAuth::renewSession();
@@ -457,19 +489,29 @@ final class SiteAuthCentral extends SiteAuthMulti
             'h' => self::handleOf($s, $site), 't' => SiteAuth::now(), 'pk' => $s['pk']]));
     }
 
-    /** $site says that whoever has this number there just signed in, in this browser (it knows what we asked it). */
+    private static function has($person)
+    {
+        $people = SiteAuth::config('people');
+        return isset($people[$person]) && in_array('multisite', SiteAuth::privilegesOf($people[$person]), true);
+    }
+
+    /**
+     * $site says that whoever has this number there just signed in, in this browser (it knows what we asked it).
+     * Signs them in here too. Returns the number if nobody with multi-site login has it, else null.
+     */
     private static function takeVouch($site, $token)
     {
         $ask = self::kept('-ask');
         self::drop('-ask');
         $d = self::signedBy($site, 'vouch', $token);
-        if ($d === null || $ask === null || !hash_equals($ask['ask'], $d['ask']) || SiteAuth::session() !== null) return;
-        foreach (SiteAuth::config('people') as $person => $roles) {
-            if (hash_equals(self::number($person, $site), (string)$d['n']) && in_array('multisite', SiteAuth::privilegesOf($roles), true)) {
+        if ($d === null || $ask === null || !hash_equals($ask['ask'], $d['ask']) || SiteAuth::session() !== null) return null;
+        foreach (array_keys(SiteAuth::config('people')) as $person) {
+            if (self::has($person) && hash_equals(self::number($person, $site), (string)$d['n'])) {
                 SiteAuth::startSession($person, 0);
-                return;
+                return null;
             }
         }
+        return (string)$d['n'];
     }
 
     private static function passkeyPage($site)

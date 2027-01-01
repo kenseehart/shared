@@ -153,6 +153,8 @@
     }
 
     var roles = user.roles.length ? user.roles.join(", ") : "none";
+    // needs_passkey: theirs too, once they open the page and use their passkey (multi-site login)
+    function has(p) { return user.privileges.concat(user.needs_passkey || []).indexOf(p) !== -1; }
     function onSite(p) { return user.here.indexOf(p) !== -1; }
     var off = user.offHere = user.off.filter(onSite).length;
     var pill = el("button", {
@@ -168,7 +170,7 @@
     var menu = el("div", { class: "sa-menu", hidden: "" });
     menu.appendChild(el("div", { class: "sa-roles" }, "Roles on " + user.site + ": " + roles));
     MENU.forEach(function (item) {
-      if ((item.privilege === null || (onSite(item.privilege) && user.privileges.indexOf(item.privilege) !== -1)) && location.pathname.indexOf(item.href) !== 0) {
+      if ((item.privilege === null || (onSite(item.privilege) && has(item.privilege))) && location.pathname.indexOf(item.href) !== 0) {
         menu.appendChild(el("a", { href: item.href }, item.label));
       }
     });

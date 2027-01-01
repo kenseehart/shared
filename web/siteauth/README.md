@@ -229,8 +229,13 @@ else none of it runs. How it works and why is at the top of `multisite.php`.
   wait for a passkey used on the central page within a day. `requirePrivilege()` sends
   them for it; `can()` is false until then, and `user()['needs_passkey']` names them.
 - **Ending it**: signing out of a site ends it there. "Sign out everywhere" on the
-  central page ends every sign-in that came from it. Taking the privilege from someone
-  stops new ones; what they have open ends with that, or when its days are over.
+  central page ends every sign-in that came from it. Someone who loses the privilege is
+  unlinked at their next sign-in on a site; what they have open there ends when its days
+  are over, and its admin pages stay closed. Turning `central` off in a site's config ends
+  what it opened there.
+- **Links** (`multisite/links.json`, account => number) are never replaced: an account or
+  a person that is linked already stays so. Should the central page ever lose its key,
+  everyone's number changes: then remove that file on each site, and link again.
 - Needs all sites on one hosting account: they read each other's public key and
   ended sign-ins in `~/.siteauth/<domain>/multisite/`.
 

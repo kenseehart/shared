@@ -24,8 +24,8 @@ $sites = [
 $lib = var_export(realpath(__DIR__ . '/..') . '/siteauth.php', true);
 $boot = '<?php define("SITEAUTH", 1); require_once ' . $lib . '; SiteAuth::boot(require __DIR__ . "/config.php");';
 $servers = [];
-$serve = function ($d) use ($tmp, &$servers, $port) {
-    $servers[$d] = proc_open([PHP_BINARY, '-d', "error_log=$tmp/log", '-S', "127.0.0.1:{$port[$d]}", '-t', "$tmp/stage/$d/public"],
+$serve = function ($d, $root = null) use ($tmp, &$servers, $port) {
+    $servers[$d] = proc_open([PHP_BINARY, '-d', "error_log=$tmp/log", '-S', "127.0.0.1:{$port[$d]}", '-t', $root ?: "$tmp/stage/$d/public"],
         [['file', '/dev/null', 'r'], ['file', "$tmp/out", 'a'], ['file', "$tmp/out", 'a']], $pipes);
     for ($i = 0; $i < 100 && !@stream_socket_client("tcp://127.0.0.1:{$port[$d]}"); $i++) usleep(50000);
 };
@@ -266,13 +266,84 @@ $j->code('jeff@example.org');
 check($who($j, $two) === 'IN jeff@example.org' && !$j->saw($id), 'he signs in there as usual');
 $configure('two.example', $sites['two.example']);
 
-// The live copy of a site takes no part.
+// The live copy of a site takes no part. Its folder is ~/<domain>, not ~/stage/<domain>/public.
+$stop('one.example');
+exec('mkdir ' . escapeshellarg("$tmp/home") . ' && cp -r ' . escapeshellarg("$tmp/stage/one.example/public") . ' ' . escapeshellarg("$tmp/home/one.example"));
+$serve('one.example', "$tmp/home/one.example");
 $l = $new();
 $l->open($l->at('one.example', '/auth/central.php'));
 check($l->status === 404 && !$l->saw('id.example'), 'on a tier where it is off, there is nothing at that address');
 $l->go('one.example', '/admin.php');
 $l->code('ken@example.org');
 check($l->body === 'PAGE for ken@example.org off ', 'and signing in and admin pages are as ever');
+check(!is_dir("$tmp/home/.siteauth/one.example/multisite"), 'and it makes no keys');
+$stop('one.example');
+$serve('one.example');
+
+// Any other name for stage's folder is stage too, so none of them opens an admin page without the passkey.
+$later(86401);
+foreach (["stage.one.example.", "stage.one.example.:{$port['one.example']}", 'stage.one.example:', 'one.example', 'x'] as $name) {
+    $b->open($b->at($one, '/who.php'), null, ["Host: $name"]);
+    check($b->body === 'IN ken@example.org', "asked for as \"$name\", the admin pages still wait");
+}
+
+// Nobody takes another's place: a pending link used with another account changes nothing.
+file_put_contents("$tmp/links", file_get_contents("$tmp/stage/one.example/.siteauth/one.example/multisite/links.json"));
+$links = "$tmp/stage/one.example/.siteauth/one.example/multisite/links.json";
+file_put_contents($links, '{}');
+$b->go($one, '/auth/central.php');
+$b->code('singer@example.org');
+check(json_decode(file_get_contents($links), true) !== [] && $who($b, $one) === 'IN singer@example.org', 'whoever signs in first is linked');
+$k->go($id, '/'); $k->code('ken@example.org');
+$thief = clone $b;
+file_put_contents($links, '{}');
+$thief->go($one, '/auth/central.php');
+copy("$tmp/links", $links);                             // meanwhile Ken links the site himself
+$thief->code('singer@example.org');
+check($thief->says('linked to another') && file_get_contents($links) === file_get_contents("$tmp/links"), 'with another account of the site, Ken\'s link stays his');
+$b = $new();
+$b->go($one, '/music.php'); $b->code('ken@example.org');
+$old = json_decode(file_get_contents($links), true);
+file_put_contents($links, '{}');
+check($who($b, $one) === 'IN ken@example.org', 'and even without the link, what came by multi-site login waits for the passkey');
+file_put_contents($links, json_encode($old));
+
+// What multi-site login opened can't leave something that outlasts it.
+check(strpos(json_encode($b->addPasskey($one, new Authenticator(-7))), 'rawId') === false && $b->status === 200, 'just after a code he can add a passkey to a site');
+$b->go($two, '/auth/central.php?next=/who.php');
+$b->open($b->at($two, '/auth/'));
+$b->open($b->at($two, '/auth/passkey.php'), '{"op":"register-options"}', ['Content-Type: application/json', 'X-SiteAuth-CSRF: ' . $b->jar[$two]['siteauth-csrf']]);
+check($b->status === 400 && $b->says('sign in here with a code'), 'but not to one that multi-site login opened');
+
+// A form, and a script's request, on a page that waits.
+$b->open($b->at($one, '/admin.php'), ['x' => 1]);
+check($b->status === 403 && $b->says('Nothing was changed') && !$b->saw($id), 'a form sent to an admin page that waits changes nothing and says so');
+
+// Two people in one browser.
+$t = $new();
+$t->go($one, '/music.php'); $t->code('jeff@example.org');
+$t->go($id, '/'); $t->code('jeff@example.org');
+$t->go($one, '/auth/central.php'); $t->code('jeff@example.org');
+$t->go($one, '/auth/logout.php');
+$t->go($id, '/auth/'); $jeff = new Authenticator(-7); $t->addPasskey($id, $jeff);
+$t->go($id, '/auth/logout.php'); $t->go($id, '/auth/'); $t->passkey($jeff);
+$t->go($one, '/admin.php'); $t->code('ken@example.org');
+check($t->says('signed in as someone else'), 'Ken signs in where the central page knows Jeff: he is told, and stays who he is');
+
+// Jeff loses multi-site login.
+$configure('one.example', ['users' => ['singer@example.org' => 'music', 'jeff@example.org' => 'sysadmin']] + $sites['one.example']);
+$configure('id.example', ['users' => []] + $sites['id.example']);
+$j = $new();
+$j->go($one, '/admin.php'); $j->code('jeff@example.org');
+check($j->body === 'PAGE for jeff@example.org off ' && !isset(json_decode(file_get_contents($links), true)['jeff@example.org']), 'someone who no longer has it is unlinked, and the site is as before for them');
+$j->go($one, '/auth/logout.php'); $j->go($one, '/admin.php'); $j->code('jeff@example.org');
+check(!$j->saw($id), 'and they don\'t pass the central page any more');
+$configure('id.example', $sites['id.example']);
+
+// A site that stops taking it.
+$configure('one.example', array_diff_key($sites['one.example'], ['central' => 1]));
+check($who($b, $one) === 'OUT', 'a site without it any more doesn\'t keep what it opened');
+$configure('one.example', $sites['one.example']);
 
 // The central page is down.
 $stop('id.example');
