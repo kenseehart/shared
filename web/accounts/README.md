@@ -11,9 +11,11 @@ id, one or more addresses, the roles they were given and how, and their requests
 - **What people prove to the sign-in themselves stays with it:** addresses they added on `/auth/` (`added-emails.json`), passkeys.
 - **From a list to records:** a site that has a list (agi.green's `signups.json`) calls `update()` or `sync()` with it. The records
   then give exactly that list back, and the sign-in exactly the same people, or nothing is saved. First beside the list, then
-  in charge of it.
+  in charge of it, with the list still written for an earlier version of the site. `agrees()` says whether the two still match:
+  if they don't, something changed one of them alone, and the site must stop rather than pick.
 - **Broken or missing:** an `AccountsError`, never an empty list. The site must stop its sign-in and say so.
-- **Backup:** `copy.php`, the one command of an ssh key, prints a copy made by SQLite itself.
+- **Backup:** `copy.php`, the one command of an ssh key, prints a copy made by SQLite itself. To put one back: first delete `accounts.db-journal`
+  if there is one (it belongs to the old file and would spoil the new one), then put the copy in place, mode 600.
 
 Used by agi.green (its deploy copies `accounts.php`, `schema.sql` and `copy.php` beside siteauth). Tests, with made-up people:
 `php web/accounts/tests/accounts_test.php`.

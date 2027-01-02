@@ -34,6 +34,8 @@ register_shutdown_function(function () use ($tmp) { exec('rm -rf ' . escapeshell
 $db = function ($f) { $p = new PDO("sqlite:$f"); $p->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION); return $p; };
 $rows = function ($f, $sql) use ($db) { return $db($f)->query($sql)->fetchAll(PDO::FETCH_NUM); };
 
+$idOf = function ($main) use ($rows, &$f) { return $rows($f, "SELECT id FROM accounts WHERE data_key = '$main'")[0][0] ?? null; };
+
 // Every kind of request there is: also one whose address is someone else's by now (dee), and a declined one with addresses (bob).
 $list = byEmail([asked('ann@x.example', 'approved', ['ann@home.example', 'ann@work.example']), asked('bob@x.example', 'declined', ['bob@home.example']), asked('cat@x.example', 'pending'),
     asked('dee@x.example', 'declined'), asked('eve@x.example', 'approved', ['dee@x.example', 'bob@x.example']), asked('fay@x.example', 'approved')]);
@@ -54,7 +56,7 @@ $music = function (array $lists) { foreach ($lists['users'] as $e => $r) $lists[
 $had = $signIn($music(gives($list)));
 check($had === $signIn($music($a->lists())) && $had[1]['dee@x.example'] === 'eve@x.example' && count($had[1]) === 8, 'the sign-in gets the same people, roles and addresses from the records as from the list');
 check(count($rows($f, 'SELECT 1 FROM accounts')) === 6, 'an account for the approved, the two from the config file, and the declined one with addresses');
-check($rows($f, "SELECT email FROM addresses WHERE account = '{$a->idOf('ken@x.example')}' ORDER BY 1") === [['ken@home.example'], ['ken@work.example'], ['ken@x.example']] && !isset($a->lists()['users']['ken@x.example']),
+check($rows($f, "SELECT email FROM addresses WHERE account = '{$idOf('ken@x.example')}' ORDER BY 1") === [['ken@home.example'], ['ken@work.example'], ['ken@x.example']] && !isset($a->lists()['users']['ken@x.example']),
     "the sysadmin's addresses are one account; the role stays in the config file");
 
 $none = $list; $none['fay@x.example']['also'] = [];
@@ -68,16 +70,16 @@ check($ids === $rows($f, $all) && $log === $rows($f, 'SELECT * FROM log') && $a-
 
 // What an admin does, through the list.
 $do = function (callable $fn) use ($a) { return $a->update('emorph', 'emorph', $fn, people(), 'gives', 'ken@x.example'); };
-$cat = $a->idOf('cat@x.example');
+$cat = $idOf('cat@x.example');
 check($do(function ($l) { $l['cat@x.example']['status'] = 'approved'; $l['cat@x.example']['decided_at'] = '2027-01-02T00:00:00+00:00'; return [$l, 'yes']; }) === 'yes' && $cat === null
     && $a->lists()['users']['cat@x.example'] === ['emorph'], 'approving someone makes their account');
 check(array_slice($rows($f, 'SELECT who, did, detail FROM log ORDER BY n'), count($log)) === [['ken@x.example', 'account made', 'cat@x.example'], ['ken@x.example', 'address on', 'cat@x.example'],
     ['ken@x.example', 'role given', 'emorph'], ['ken@x.example', 'request approved', 'cat@x.example']], 'the log says who did what');
-$cat = $a->idOf('cat@x.example');
+$cat = $idOf('cat@x.example');
 $do(function ($l) { $l['cat@x.example']['status'] = 'declined'; return [$l, null]; });
 check(!isset($a->lists()['users']['cat@x.example']), 'declined, the role is gone');
 $do(function ($l) { $l['cat@x.example']['status'] = 'approved'; return [$l, null]; });
-check($a->idOf('cat@x.example') === $cat, 'approved again, the account has the id it had');
+check($idOf('cat@x.example') === $cat, 'approved again, the account has the id it had');
 $do(function ($l) { $l['ann@x.example']['also'] = ['ann@work.example']; $l['fay@x.example']['also'] = ['ann@home.example']; return [$l, null]; });
 check($a->lists()['more_emails'] === ['eve@x.example' => ['dee@x.example', 'bob@x.example'], 'ann@x.example' => ['ann@work.example'], 'fay@x.example' => ['ann@home.example']]
     || $signIn($music($a->lists()))[1]['ann@home.example'] === 'fay@x.example', 'an address can move to someone else in one change');
@@ -86,9 +88,11 @@ check($a->lists()['more_emails'] === ['eve@x.example' => ['dee@x.example', 'bob@
 $p = $db($f);
 $p->exec("INSERT INTO grants VALUES ('$cat', 'music', 'hand', 'ken', '2027-01-01T00:00:00+00:00', NULL), ('$cat', 'tunes', 'plan', 'ken', '2026-01-01T00:00:00+00:00', '2026-02-01T00:00:00+00:00')");
 $do(function ($l) { return [$l, null]; });
-check($a->lists()['users']['cat@x.example'] === ['emorph', 'music'] && $a->agrees('emorph', $a->requests('emorph'), gives($a->requests('emorph'))), 'a role given by hand stays, one whose time is over does not count');
+check($a->lists()['users']['cat@x.example'] === ['emorph', 'music'] && $a->agrees('emorph', $a->requests('emorph')) && !$a->agrees('emorph', $list), 'a role given by hand stays, one whose time is over does not count');
 $p->exec("UPDATE accounts SET status = 'blocked' WHERE id = '$cat'");
 check(!isset($a->lists()['users']['cat@x.example']), 'a blocked account has no access');
+$do(function ($l) { return [$l, null]; });
+check(!isset($a->lists()['users']['cat@x.example']) && isset($a->lists()['users']['ann@x.example']), 'and the list can still change meanwhile');
 $p->exec("UPDATE accounts SET status = 'open'");
 
 // All of it or nothing.
@@ -121,7 +125,7 @@ mkdir("$tmp/home/.siteauth/example.org", 0700, true);
 copy($f, "$tmp/home/.siteauth/example.org/accounts.db");
 file_put_contents("$tmp/home/.siteauth/example.org/passkeys.json", '{"k":1}');
 file_put_contents("$tmp/home/.siteauth/example.org/key", 'secret');
-$fetch = function ($domain) use ($tmp) { exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__DIR__ . '/../copy.php') . ' ' . escapeshellarg("$tmp/home") . " $domain .list/signups.json 2>/dev/null", $o, $code); return [$code, implode("\n", $o)]; };
+$fetch = function ($domain) use ($tmp) { exec('TMPDIR=' . escapeshellarg($tmp) . ' ' . escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__DIR__ . '/../copy.php') . ' ' . escapeshellarg("$tmp/home") . " $domain .list/signups.json 2>/dev/null", $o, $code); return [$code, implode("\n", $o)]; };
 [$code, $json] = $fetch('example.org');
 $got = json_decode($json, true);
 check($code === 0 && array_keys($got['files']) === ['.siteauth/example.org/accounts.db', '.siteauth/example.org/passkeys.json'] && $got['absent'] === ['.siteauth/example.org/added-emails.json', '.list/signups.json']
@@ -129,6 +133,8 @@ check($code === 0 && array_keys($got['files']) === ['.siteauth/example.org/accou
 file_put_contents("$tmp/fetched.db", base64_decode($got['files']['.siteauth/example.org/accounts.db']['base64']));
 check(Accounts::open("$tmp/fetched.db")->lists() === $a->lists() && hash_file('sha256', "$tmp/fetched.db") === $got['files']['.siteauth/example.org/accounts.db']['sha256'], 'put back from that, the same people sign in');
 check($fetch('example.net') === [1, ''], 'without an accounts file it fails and gives nothing');
+mkdir("$tmp/home/.list/signups.json", 0700, true);
+check($fetch('example.org') === [1, ''] && !glob("$tmp/accounts-copy-*"), 'also when one of the lists cannot be read; and no copy is left lying about');
 
 // A file that is not as it should be is never an empty one.
 refused(function () use ($tmp) { Accounts::open("$tmp/none.db"); }, 'missing', 'a missing file is an error');
@@ -141,8 +147,12 @@ refused(function () use ($tmp) { Accounts::open("$tmp/empty.db"); }, 'layout 0',
 copy($f, "$tmp/later.db"); $db("$tmp/later.db")->exec('PRAGMA user_version = 2');
 refused(function () use ($tmp) { Accounts::open("$tmp/later.db"); }, 'layout 2', 'and one with a layout this code does not know');
 $bytes = file_get_contents($m);
-file_put_contents("$tmp/torn.db", substr($bytes, 0, 4096 * 2) . str_repeat("\xff", strlen($bytes) - 4096 * 2));
-refused(function () use ($tmp) { $t = Accounts::open("$tmp/torn.db"); $t->lists(); $t->check(); }, 'accounts file', 'a damaged one');
+$pages = strlen($bytes) / 4096; $odd = []; $found = 0;
+for ($i = 0; $i < $pages; $i++) {                        // one page after another damaged
+    file_put_contents("$tmp/torn.db", substr_replace($bytes, str_repeat("\xff", 4096), $i * 4096, 4096));
+    try { $t = Accounts::open("$tmp/torn.db"); $t->lists(); $t->requests('emorph'); $t->check(); } catch (AccountsError $e) { $found++; } catch (Throwable $e) { $odd[] = get_class($e); }
+}
+check(!$odd && $found === $pages, "a damaged one, whichever of its $pages pages it is");
 
 echo $fails ? "\n$fails failed\n" : "\nall passed\n";
 exit($fails ? 1 : 0);

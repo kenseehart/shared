@@ -22,6 +22,8 @@ final class Accounts
 
     /** @var PDO */
     private $db;
+    /** @var bool */
+    private $inside = false;       // a transaction
 
     /** Starts an empty file. Only ever asked for by name: a file that should be there and isn't is an error (open()). */
     public static function create($file)
@@ -31,8 +33,10 @@ final class Accounts
         try {
             touch($new);
             chmod($new, 0600);
+            $schema = @file_get_contents(__DIR__ . '/schema.sql');
+            if (!$schema) throw new AccountsError('schema.sql cannot be read');
             $db = self::connect($new);
-            $db->exec(file_get_contents(__DIR__ . '/schema.sql') . 'PRAGMA user_version = ' . self::LAYOUT);
+            $db->exec($schema . 'PRAGMA user_version = ' . self::LAYOUT);
             $db = null;                        // closed, so the file is whole
             if (!@link($new, $file)) throw new AccountsError('there is an accounts file already, or it cannot be made');
         } catch (PDOException $e) {
@@ -65,21 +69,24 @@ final class Accounts
         return $db;
     }
 
+    /** All the rows at once: a damaged page can show up at any of them, and is this class's error there too. */
     private function q($sql, array $args = [])
     {
         try {
             $st = $this->db->prepare($sql);
             $st->execute($args);
-            return $st;
+            return $st->fetchAll();
         } catch (PDOException $e) {
             throw new AccountsError('the accounts file: ' . $e->getMessage());
         }
     }
 
-    /** $fn() in one transaction, one at a time: all of it, or nothing if it throws. */
-    private function change(callable $fn)
+    /** $fn() in one transaction: all of it, or nothing if it throws. Changes are made one at a time; readers see the file as it is at one moment. */
+    private function transaction($begin, callable $fn)
     {
-        $this->q('BEGIN IMMEDIATE');
+        if ($this->inside) return $fn();
+        $this->q($begin);
+        $this->inside = true;
         try {
             $answer = $fn();
             $this->q('COMMIT');
@@ -87,21 +94,32 @@ final class Accounts
         } catch (Throwable $e) {
             try { $this->db->exec('ROLLBACK'); } catch (PDOException $gone) { /* a failed commit has ended it already */ }
             throw $e;
+        } finally {
+            $this->inside = false;
         }
     }
+
+    private function change(callable $fn) { return $this->transaction('BEGIN IMMEDIATE', $fn); }
 
     // ------------------------------------------------------------------
     // What the sign-in takes
 
     /**
      * ['users' => main address => [roles], 'more_emails' => main address => [the others]], for siteauth's config. Without
-     * the addresses the site's config file gives itself. $source: only the roles that came that way.
+     * the addresses the site's config file gives itself.
      */
-    public function lists($source = null)
+    public function lists()
+    {
+        return $this->transaction('BEGIN', function () {
+            return $this->give("a.status = 'open' AND (g.until IS NULL OR g.until > ?)", [gmdate('c')]);
+        });
+    }
+
+    /** The lists, from the roles that $which picks. */
+    private function give($which, array $args)
     {
         $users = $more = [];
-        foreach ($this->q("SELECT a.data_key, g.role FROM grants g JOIN accounts a ON a.id = g.account WHERE a.status = 'open' AND (g.until IS NULL OR g.until > ?)"
-            . ($source === null ? '' : ' AND g.source = ?') . ' ORDER BY g.rowid', $source === null ? [gmdate('c')] : [gmdate('c'), $source]) as $r) {
+        foreach ($this->q("SELECT a.data_key, g.role FROM grants g JOIN accounts a ON a.id = g.account WHERE $which ORDER BY g.rowid", $args) as $r) {
             if (!in_array($r['role'], $users[$r['data_key']] ?? [], true)) $users[$r['data_key']][] = $r['role'];
         }
         foreach ($this->q("SELECT a.data_key, d.email FROM addresses d JOIN accounts a ON a.id = d.account WHERE d.main = 0 AND d.source = 'request' ORDER BY d.rowid") as $r) {
@@ -110,26 +128,21 @@ final class Accounts
         return ['users' => $users, 'more_emails' => $more];
     }
 
-    /** The permanent id of the account with this main address, or null. */
-    public function idOf($main)
-    {
-        $id = $this->q('SELECT id FROM accounts WHERE data_key = ?', [$main])->fetchColumn();
-        return $id === false ? null : $id;
-    }
-
     // ------------------------------------------------------------------
     // The list
 
     /** The list of one product's requests, as sync() took it. */
     public function requests($product)
     {
-        $also = $list = [];
-        foreach ($this->q("SELECT account, email FROM addresses WHERE main = 0 AND source = 'request' ORDER BY rowid") as $r) $also[$r['account']][] = $r['email'];
-        foreach ($this->q('SELECT * FROM requests WHERE product = ? ORDER BY rowid', [$product]) as $r) {
-            $list[$r['email']] = ['name' => $r['name'], 'email' => $r['email'], 'about' => $r['about'], 'at' => $r['at'], 'status' => $r['status'],
-                'decided_at' => $r['decided_at'], 'notified' => $r['notified']] + (isset($also[$r['account']]) ? ['also' => $also[$r['account']]] : []);
-        }
-        return $list;
+        return $this->transaction('BEGIN', function () use ($product) {
+            $also = $list = [];
+            foreach ($this->q("SELECT account, email FROM addresses WHERE main = 0 AND source = 'request' ORDER BY rowid") as $r) $also[$r['account']][] = $r['email'];
+            foreach ($this->q('SELECT * FROM requests WHERE product = ? ORDER BY rowid', [$product]) as $r) {
+                $list[$r['email']] = ['name' => $r['name'], 'email' => $r['email'], 'about' => $r['about'], 'at' => $r['at'], 'status' => $r['status'],
+                    'decided_at' => $r['decided_at'], 'notified' => $r['notified']] + (isset($also[$r['account']]) ? ['also' => $also[$r['account']]] : []);
+            }
+            return $list;
+        });
     }
 
     /**
@@ -160,7 +173,7 @@ final class Accounts
     private function put($product, $role, array $list, array $people, array $expect, $who)
     {
         $now = gmdate('c');
-        $ids = array_column($this->q('SELECT data_key, id FROM accounts')->fetchAll(), 'id', 'data_key');
+        $ids = array_column($this->q('SELECT data_key, id FROM accounts'), 'id', 'data_key');
         $account = function ($main, $name, $at) use (&$ids, $now, $who) {
             if (!isset($ids[$main])) {
                 $ids[$main] = bin2hex(random_bytes(8));
@@ -198,7 +211,7 @@ final class Accounts
         foreach ($ids as $main => $id) if (!isset($addresses[$main])) $give($main, $id, 1, 'request');     // an account keeps its main address, unless it is someone else's by now
 
         // Addresses go before they come: one may move from an account that lost its role to another.
-        $had = array_column($this->q('SELECT email, account, main, source FROM addresses')->fetchAll(), null, 'email');
+        $had = array_column($this->q('SELECT email, account, main, source FROM addresses'), null, 'email');
         foreach ($had as $e => $r) {
             $w = $addresses[$e] ?? null;
             if ($w && [$w['account'], $w['main'], $w['source']] === [$r['account'], (int)$r['main'], $r['source']]) { unset($addresses[$e]); continue; }
@@ -209,7 +222,7 @@ final class Accounts
             $this->q('INSERT INTO addresses (email, account, main, source, added_at) VALUES (?, ?, ?, ?, ?)', [$e, $w['account'], $w['main'], $w['source'], $w['added_at']]);
             $this->log($now, $who, 'address on', $w['account'], $e);
         }
-        foreach ($this->q("SELECT account FROM grants WHERE source = 'request' AND role = ?", [$role])->fetchAll() as $r) {
+        foreach ($this->q("SELECT account FROM grants WHERE source = 'request' AND role = ?", [$role]) as $r) {
             if (isset($grants["{$r['account']} $role"])) { unset($grants["{$r['account']} $role"]); continue; }
             $this->q("DELETE FROM grants WHERE account = ? AND role = ? AND source = 'request'", [$r['account'], $role]);
             $this->log($now, $who, 'role taken', $r['account'], $role);
@@ -218,7 +231,7 @@ final class Accounts
             $this->q("INSERT INTO grants (account, role, source, granted_by, at) VALUES (?, ?, 'request', ?, ?)", [$g['account'], $role, $g['granted_by'], $g['at']]);
             $this->log($now, $who, 'role given', $g['account'], $role);
         }
-        $was = $this->q('SELECT * FROM requests WHERE product = ? ORDER BY rowid', [$product])->fetchAll();
+        $was = $this->q('SELECT * FROM requests WHERE product = ? ORDER BY rowid', [$product]);
         if ($was !== $this->rows($product, $requests)) {
             $this->q('DELETE FROM requests WHERE product = ?', [$product]);
             foreach ($this->rows($product, $requests) as $r) {
@@ -228,10 +241,10 @@ final class Accounts
             foreach ($requests as $e => $r) if (($status[$e] ?? null) !== $r['status']) $this->log($now, $who, "request {$r['status']}", $r['account'], $e);
         }
 
-        $twice = $this->q("SELECT a.data_key FROM grants g JOIN accounts a ON a.id = g.account LEFT JOIN addresses d ON d.email = a.data_key AND d.account = a.id WHERE d.email IS NULL")->fetchColumn();
-        if ($twice !== false) throw new AccountsError("$twice has a role, but its main address is not its own");
+        $twice = $this->q("SELECT a.data_key FROM grants g JOIN accounts a ON a.id = g.account LEFT JOIN addresses d ON d.email = a.data_key AND d.account = a.id WHERE d.email IS NULL");
+        if ($twice) throw new AccountsError("{$twice[0]['data_key']} has a role, but its main address is not its own");
         if (!self::same($this->requests($product), $list)) throw new AccountsError('the records do not give the same list back');
-        if (self::sorted($this->lists('request')) !== self::sorted($expect)) throw new AccountsError('the records do not give the sign-in the same people, addresses and roles');
+        if (self::sorted($this->give("g.source = 'request'", [])) !== self::sorted($expect)) throw new AccountsError('the records do not give the sign-in the same people, addresses and roles');
     }
 
     private function rows($product, array $requests)
@@ -261,11 +274,8 @@ final class Accounts
         return $a;
     }
 
-    /** Does the product's list, kept elsewhere, say the same as the records? For a status page. */
-    public function agrees($product, array $list, array $expect)
-    {
-        return self::same($this->requests($product), $list) && self::sorted($this->lists('request')) === self::sorted($expect);
-    }
+    /** Does the product's list, kept elsewhere, say the same as the records? */
+    public function agrees($product, array $list) { return self::same($this->requests($product), $list); }
 
     // ------------------------------------------------------------------
     // Its health, and a copy
@@ -273,9 +283,9 @@ final class Accounts
     /** Throws unless the whole file is sound. */
     public function check()
     {
-        $bad = $this->q('PRAGMA integrity_check')->fetchColumn();
+        $bad = $this->q('PRAGMA integrity_check')[0]['integrity_check'] ?? 'no answer';
         if ($bad !== 'ok') throw new AccountsError("the accounts file is damaged: $bad");
-        if ($this->q('PRAGMA foreign_key_check')->fetch()) throw new AccountsError('the accounts file has a row without its account');
+        if ($this->q('PRAGMA foreign_key_check')) throw new AccountsError('the accounts file has a row without its account');
     }
 
     /** A copy of $file as it is at one moment, made by SQLite itself, so a change being saved meanwhile can't spoil it. */

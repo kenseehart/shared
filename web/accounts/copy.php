@@ -12,6 +12,7 @@ if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 require_once __DIR__ . '/accounts.php';
 
 $tmp = null;
+$code = 0;
 try {
     if ($argc < 3) throw new AccountsError('usage: copy.php <folder> <domain> [files]');
     $state = ".siteauth/$argv[2]";
@@ -22,14 +23,14 @@ try {
     $out = ['made' => gmdate('c'), 'files' => [], 'absent' => []];
     foreach (["$state/accounts.db" => $tmp] + array_combine($names, array_map(function ($n) use ($argv) { return "$argv[1]/$n"; }, $names)) as $name => $path) {
         if (!file_exists($path)) { $out['absent'][] = $name; continue; }
-        $text = @file_get_contents($path);
+        $text = is_file($path) ? @file_get_contents($path) : false;
         if ($text === false) throw new AccountsError("$name cannot be read");
         $out['files'][$name] = ['sha256' => hash('sha256', $text), 'base64' => base64_encode($text)];
     }
     echo json_encode($out, JSON_UNESCAPED_SLASHES), "\n";
 } catch (Throwable $e) {
     fwrite(STDERR, 'accounts copy: ' . $e->getMessage() . "\n");
-    exit(1);
-} finally {
-    if ($tmp) @unlink($tmp);
+    $code = 1;
 }
+if ($tmp) @unlink($tmp);      // it holds everyone's addresses
+exit($code);
